@@ -49,6 +49,7 @@ import {
 import {
   canalFolioVip,
   crearOAsignarVipPass,
+  folioEsExcepcionLineaFisica,
   folioSaltaOrden,
   formatoNotasCompradoraVip,
   formatearFolioVip,
@@ -102,6 +103,9 @@ export function RegistrarVipPassDialog({
   const [existingGcId, setExistingGcId] = useState<string | null>(null)
   const [saltaOrden, setSaltaOrden] = useState(false)
   const [confirmSaltoOpen, setConfirmSaltoOpen] = useState(false)
+  /** Folio de rango en línea permitido como físico (lista de campaña + Lovable not_found). */
+  const [excepcionLineaFisica, setExcepcionLineaFisica] = useState(false)
+  const [confirmExcepcionOpen, setConfirmExcepcionOpen] = useState(false)
 
   const [servicio, setServicio] = useState("")
   const [monto, setMonto] = useState("")
@@ -145,6 +149,7 @@ export function RegistrarVipPassDialog({
     setLovableGc(null)
     setExistingGcId(null)
     setSaltaOrden(false)
+    setExcepcionLineaFisica(false)
     setServicio("")
     setMonto("")
     setMetodoPago("efectivo")
@@ -266,6 +271,7 @@ export function RegistrarVipPassDialog({
     setLovableGc(null)
     setExistingGcId(null)
     setSaltaOrden(false)
+    setExcepcionLineaFisica(false)
     setTitularConfirmada(false)
     setDuplicadoDetectado(null)
     setForzarCrearNueva(false)
@@ -362,8 +368,25 @@ export function RegistrarVipPassDialog({
       return
     }
     if (lovable.outcome === "not_found") {
+      const enLista = folioEsExcepcionLineaFisica(
+        num,
+        campana.foliosLineaVendidosFisicos,
+      )
+      if (enLista && isAdmin) {
+        setOrigen("sucursal")
+        setExcepcionLineaFisica(true)
+        setFolioStatus("ok_fisico")
+        setFolioMsg(
+          "Excepción de campaña: folio de rango en línea no vendido en luna27.mx — se registrará como venta física (solo admin)",
+        )
+        return
+      }
       setFolioStatus("error")
-      setFolioMsg("Folio de rango en línea no encontrado en luna27.mx")
+      setFolioMsg(
+        enLista && !isAdmin
+          ? "Este folio es excepción física de campaña; solo un admin puede registrarlo"
+          : "Folio de rango en línea no encontrado en luna27.mx",
+      )
       return
     }
 
@@ -544,6 +567,10 @@ export function RegistrarVipPassDialog({
   }
 
   const handleGuardar = async () => {
+    if (excepcionLineaFisica && isAdmin && folioStatus === "ok_fisico") {
+      setConfirmExcepcionOpen(true)
+      return
+    }
     if (saltaOrden && isAdmin && folioStatus === "ok_fisico") {
       setConfirmSaltoOpen(true)
       return
@@ -590,6 +617,7 @@ export function RegistrarVipPassDialog({
                     onChange={(e) => {
                       setFolio(e.target.value)
                       setFolioStatus(null)
+                      setExcepcionLineaFisica(false)
                     }}
                     placeholder={
                       siguienteFisico != null
@@ -620,11 +648,13 @@ export function RegistrarVipPassDialog({
                   <p className={`text-xs flex items-start gap-1 ${
                     folioStatus === "voided" || folioStatus === "error" || folioStatus === "exists" || folioStatus === "expired"
                       ? "text-red-600"
-                      : saltaOrden
+                      : saltaOrden || excepcionLineaFisica
                         ? "text-amber-700"
                         : "text-emerald-700"
                   }`}>
-                    {(saltaOrden || folioStatus === "voided") && <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />}
+                    {(saltaOrden || excepcionLineaFisica || folioStatus === "voided") && (
+                      <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                    )}
                     {folioMsg}
                   </p>
                 )}
@@ -909,6 +939,30 @@ export function RegistrarVipPassDialog({
               }}
             >
               Confirmar y registrar
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={confirmExcepcionOpen} onOpenChange={setConfirmExcepcionOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Registrar folio en línea como físico</AlertDialogTitle>
+            <AlertDialogDescription>
+              El folio {folio} está en el rango en línea, pero figura en las excepciones de la campaña
+              y no está vendido en luna27.mx. Se registrará como venta física de{" "}
+              {campana?.sucursalVentaNombre || "la sucursal de venta"} (cobro en caja). ¿Continuar?
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancelar</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                setConfirmExcepcionOpen(false)
+                void ejecutarRegistro()
+              }}
+            >
+              Confirmar venta física
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

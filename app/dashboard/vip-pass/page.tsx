@@ -54,6 +54,7 @@ import {
   getVipPassCampanaActiva,
   getVipPassCampanas,
   getVipPassPrecios,
+  validarFoliosLineaVendidosFisicos,
 } from "@/lib/data/vip-pass"
 import type {
   VipPassCampana,
@@ -80,6 +81,7 @@ const emptyCampanaForm = () => ({
   lineaHasta: "",
   fisicoDesde: "",
   fisicoHasta: "",
+  foliosLineaVendidosFisicos: "",
   sucursalVentaId: "",
   activa: true,
 })
@@ -210,6 +212,7 @@ export default function VipPassAdminPage() {
       lineaHasta: String(c.lineaHasta),
       fisicoDesde: String(c.fisicoDesde),
       fisicoHasta: String(c.fisicoHasta),
+      foliosLineaVendidosFisicos: c.foliosLineaVendidosFisicos || "",
       sucursalVentaId: c.sucursalVentaId || "",
       activa: c.activa,
     })
@@ -217,16 +220,29 @@ export default function VipPassAdminPage() {
   }
 
   const saveCampana = async () => {
+    const lineaDesde = Number(campanaForm.lineaDesde)
+    const lineaHasta = Number(campanaForm.lineaHasta)
+    const excErr = validarFoliosLineaVendidosFisicos(
+      campanaForm.foliosLineaVendidosFisicos,
+      lineaDesde,
+      lineaHasta,
+    )
+    if (excErr) {
+      toast.error(excErr)
+      return
+    }
+
     setSavingCampana(true)
     const payload = {
       nombre: campanaForm.nombre,
       vigenciaHasta: campanaForm.vigenciaHasta,
       usosIncluidos: Number(campanaForm.usosIncluidos) || 0,
       folioPrefijo: campanaForm.folioPrefijo,
-      lineaDesde: Number(campanaForm.lineaDesde),
-      lineaHasta: Number(campanaForm.lineaHasta),
+      lineaDesde,
+      lineaHasta,
       fisicoDesde: Number(campanaForm.fisicoDesde),
       fisicoHasta: Number(campanaForm.fisicoHasta),
+      foliosLineaVendidosFisicos: campanaForm.foliosLineaVendidosFisicos.trim() || null,
       sucursalVentaId: campanaForm.sucursalVentaId || null,
       activa: campanaForm.activa,
     }
@@ -722,6 +738,19 @@ export default function VipPassAdminPage() {
                 <Label>Físico hasta</Label>
                 <Input type="number" value={campanaForm.fisicoHasta} onChange={(e) => setCampanaForm((f) => ({ ...f, fisicoHasta: e.target.value }))} />
               </div>
+            </div>
+            <div className="space-y-1">
+              <Label>Folios en rango en línea vendidos como físicos</Label>
+              <Input
+                value={campanaForm.foliosLineaVendidosFisicos}
+                onChange={(e) =>
+                  setCampanaForm((f) => ({ ...f, foliosLineaVendidosFisicos: e.target.value }))
+                }
+                placeholder="3016-3020, 3050"
+              />
+              <p className="text-xs text-muted-foreground">
+                Opcional. Números o rangos dentro del rango en línea, separados por coma. Solo admin puede registrarlos como venta física si no aparecen vendidos en luna27.mx.
+              </p>
             </div>
             <div className="space-y-1">
               <Label>Sucursal de venta</Label>

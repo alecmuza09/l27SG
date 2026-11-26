@@ -10,6 +10,11 @@ export interface VipPassCampana {
   lineaHasta: number
   fisicoDesde: number
   fisicoHasta: number
+  /**
+   * Folios del rango en línea que se permiten registrar como venta física.
+   * Texto libre: rangos y números sueltos, p. ej. "3016-3020, 3050".
+   */
+  foliosLineaVendidosFisicos: string | null
   sucursalVentaId: string | null
   sucursalVentaNombre?: string | null
   activa: boolean

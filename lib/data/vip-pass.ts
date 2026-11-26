@@ -53,6 +53,80 @@ export function canalFolioVip(
   return null
 }
 
+/**
+ * Parsea "3016-3020, 3050" → números ordenados únicos.
+ * Formato: enteros positivos o rangos `desde-hasta`, separados por comas.
+ */
+export function parseFoliosLineaVendidosFisicos(
+  raw: string | null | undefined,
+): { ok: true; numeros: number[] } | { ok: false; error: string } {
+  const texto = (raw ?? "").trim()
+  if (!texto) return { ok: true, numeros: [] }
+
+  const numeros = new Set<number>()
+  const partes = texto.split(",")
+  for (const parteRaw of partes) {
+    const parte = parteRaw.trim()
+    if (!parte) continue
+
+    const rango = parte.match(/^(\d+)\s*-\s*(\d+)$/)
+    if (rango) {
+      const desde = Number(rango[1])
+      const hasta = Number(rango[2])
+      if (!Number.isInteger(desde) || !Number.isInteger(hasta)) {
+        return { ok: false, error: `Rango inválido: "${parte}"` }
+      }
+      if (desde > hasta) {
+        return { ok: false, error: `Rango invertido: "${parte}" (usa menor-mayor)` }
+      }
+      if (hasta - desde > 5000) {
+        return { ok: false, error: `Rango demasiado amplio: "${parte}"` }
+      }
+      for (let n = desde; n <= hasta; n++) numeros.add(n)
+      continue
+    }
+
+    if (!/^\d+$/.test(parte)) {
+      return {
+        ok: false,
+        error: `Formato inválido: "${parte}". Usa números o rangos (ej. 3016-3020, 3050)`,
+      }
+    }
+    const n = Number(parte)
+    if (!Number.isInteger(n) || n <= 0) {
+      return { ok: false, error: `Número inválido: "${parte}"` }
+    }
+    numeros.add(n)
+  }
+
+  return { ok: true, numeros: [...numeros].sort((a, b) => a - b) }
+}
+
+/** Valida formato y que todos los folios estén dentro del rango en línea de la campaña. */
+export function validarFoliosLineaVendidosFisicos(
+  raw: string | null | undefined,
+  lineaDesde: number,
+  lineaHasta: number,
+): string | null {
+  const parsed = parseFoliosLineaVendidosFisicos(raw)
+  if (!parsed.ok) return parsed.error
+  for (const n of parsed.numeros) {
+    if (n < lineaDesde || n > lineaHasta) {
+      return `El folio ${n} está fuera del rango en línea (${lineaDesde}–${lineaHasta})`
+    }
+  }
+  return null
+}
+
+export function folioEsExcepcionLineaFisica(
+  numero: number,
+  raw: string | null | undefined,
+): boolean {
+  const parsed = parseFoliosLineaVendidosFisicos(raw)
+  if (!parsed.ok) return false
+  return parsed.numeros.includes(numero)
+}
+
 /** VIP por type Lovable o por prefijo+número dentro de los rangos de la campaña activa. */
 export function esFolioVipPassDetectado(opts: {
   codigo: string
@@ -83,6 +157,11 @@ function mapCampana(row: any): VipPassCampana {
     lineaHasta: Number(row.linea_hasta),
     fisicoDesde: Number(row.fisico_desde),
     fisicoHasta: Number(row.fisico_hasta),
+    foliosLineaVendidosFisicos:
+      row.folios_linea_vendidos_fisicos != null &&
+      String(row.folios_linea_vendidos_fisicos).trim() !== ""
+        ? String(row.folios_linea_vendidos_fisicos).trim()
+        : null,
     sucursalVentaId: row.sucursal_venta_id || null,
     sucursalVentaNombre: row.sucursal?.nombre ?? null,
     activa: Boolean(row.activa),
@@ -173,8 +252,17 @@ export type VipPassCampanaInput = {
   lineaHasta: number
   fisicoDesde: number
   fisicoHasta: number
+  /** Texto opcional: "3016-3020, 3050". Vacío/null = sin excepciones. */
+  foliosLineaVendidosFisicos?: string | null
   sucursalVentaId?: string | null
   activa?: boolean
+}
+
+function normalizarFoliosLineaVendidosFisicos(
+  raw: string | null | undefined,
+): string | null {
+  const t = (raw ?? "").trim()
+  return t || null
 }
 
 function validarRangosCampana(input: VipPassCampanaInput): string | null {
@@ -184,6 +272,12 @@ function validarRangosCampana(input: VipPassCampanaInput): string | null {
   if (input.usosIncluidos <= 0) return "Los usos incluidos deben ser mayores a 0"
   if (input.lineaDesde > input.lineaHasta) return "Rango en línea inválido"
   if (input.fisicoDesde > input.fisicoHasta) return "Rango físico inválido"
+  const excErr = validarFoliosLineaVendidosFisicos(
+    input.foliosLineaVendidosFisicos,
+    input.lineaDesde,
+    input.lineaHasta,
+  )
+  if (excErr) return excErr
   return null
 }
 
@@ -215,6 +309,9 @@ export async function crearVipPassCampana(
       linea_hasta: input.lineaHasta,
       fisico_desde: input.fisicoDesde,
       fisico_hasta: input.fisicoHasta,
+      folios_linea_vendidos_fisicos: normalizarFoliosLineaVendidosFisicos(
+        input.foliosLineaVendidosFisicos,
+      ),
       sucursal_venta_id: input.sucursalVentaId || null,
       activa: activar,
     })
@@ -246,6 +343,9 @@ export async function actualizarVipPassCampana(
       linea_hasta: input.lineaHasta,
       fisico_desde: input.fisicoDesde,
       fisico_hasta: input.fisicoHasta,
+      folios_linea_vendidos_fisicos: normalizarFoliosLineaVendidosFisicos(
+        input.foliosLineaVendidosFisicos,
+      ),
       sucursal_venta_id: input.sucursalVentaId || null,
       activa: activar,
     })
