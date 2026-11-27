@@ -84,8 +84,11 @@ import {
   saveAgendaBloquesToDB,
   subscribeAgendaBloquesRealtime,
   unsubscribeAgendaBloquesRealtime,
+  normalizeBloqueNota,
+  NOTA_BLOQUE_MAX,
   type AgendaBloque,
 } from "@/lib/data/agenda-bloques"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   getPagosFromDB,
   distribuirMontoPago,
@@ -188,6 +191,8 @@ interface BloqueAgenda {
   horaInicio?: string
   /** Fin de franja. */
   horaFin?: string
+  /** Nota opcional; bloques antiguos pueden no traerla. */
+  nota?: string | null
 }
 
 // Altura por slot en px (incluye margen)
@@ -308,6 +313,7 @@ function AgendaEditarBloqueDialog({
   const [horaInicio, setHoraInicio] = useState("13:00")
   const [horaFin, setHoraFin] = useState("14:00")
   const [duracionMin, setDuracionMin] = useState(60)
+  const [nota, setNota] = useState("")
 
   useEffect(() => {
     if (!bloque || !open) return
@@ -319,6 +325,7 @@ function AgendaEditarBloqueDialog({
     const hf = bloque.horaFin?.substring(0, 5) ?? "14:00"
     setHoraInicio(hi)
     setHoraFin(hf)
+    setNota(bloque.nota?.trim() ?? "")
     if (bloque.horaInicio && bloque.horaFin && bloqueTieneVentanaHoraria(bloque)) {
       const d = horaToMins(bloque.horaFin) - horaToMins(bloque.horaInicio)
       if (d > 0) setDuracionMin(d)
@@ -356,6 +363,7 @@ function AgendaEditarBloqueDialog({
       tipo,
       horaInicio: hi,
       horaFin: hf,
+      nota: normalizeBloqueNota(nota),
     })
   }
 
@@ -438,6 +446,21 @@ function AgendaEditarBloqueDialog({
               </div>
             </div>
           )}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor="editar-bloque-nota">Nota <span className="text-muted-foreground font-normal">(opcional)</span></Label>
+              <span className="text-[11px] tabular-nums text-muted-foreground">{nota.length}/{NOTA_BLOQUE_MAX}</span>
+            </div>
+            <Textarea
+              id="editar-bloque-nota"
+              rows={2}
+              maxLength={NOTA_BLOQUE_MAX}
+              value={nota}
+              onChange={(e) => setNota(e.target.value.slice(0, NOTA_BLOQUE_MAX))}
+              placeholder="Ej. cita médica, regresa a las 3:30"
+              className="min-h-[52px] resize-none text-sm"
+            />
+          </div>
           <div className="flex flex-wrap gap-2 justify-between pt-2 border-t">
             <Button
               type="button"
@@ -457,6 +480,69 @@ function AgendaEditarBloqueDialog({
             </div>
           </div>
         </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function AgendaEditarNotaBloqueDialog({
+  bloque,
+  open,
+  onOpenChange,
+  onSave,
+}: {
+  bloque: BloqueAgenda | null
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onSave: (b: BloqueAgenda) => void
+}) {
+  const [nota, setNota] = useState("")
+
+  useEffect(() => {
+    if (!bloque || !open) return
+    setNota(bloque.nota?.trim() ?? "")
+  }, [bloque, open])
+
+  const guardar = () => {
+    if (!bloque) return
+    onSave({
+      ...bloque,
+      nota: normalizeBloqueNota(nota),
+    })
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-sm">
+        <DialogHeader>
+          <DialogTitle>Editar nota</DialogTitle>
+          <DialogDescription>
+            Agrega o cambia la nota de este bloque. Vacía = sin nota.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-2 py-2">
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor="solo-editar-nota">Nota</Label>
+            <span className="text-[11px] tabular-nums text-muted-foreground">{nota.length}/{NOTA_BLOQUE_MAX}</span>
+          </div>
+          <Textarea
+            id="solo-editar-nota"
+            rows={2}
+            maxLength={NOTA_BLOQUE_MAX}
+            value={nota}
+            onChange={(e) => setNota(e.target.value.slice(0, NOTA_BLOQUE_MAX))}
+            placeholder="Ej. cita médica, regresa a las 3:30"
+            className="min-h-[52px] resize-none text-sm"
+          />
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            Cancelar
+          </Button>
+          <Button type="button" onClick={guardar}>
+            Guardar
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   )
@@ -532,6 +618,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
     horaInicio: string
     horaFin: string
     duracionFranjaMin: number
+    nota: string
   }>({
     empleadoId: '',
     tipo: 'comida',
@@ -539,6 +626,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
     horaInicio: '13:00',
     horaFin: '14:00',
     duracionFranjaMin: 60,
+    nota: '',
   })
   /** Overrides empleado_id → { sucursal_id, horario } para selectedDate (solo lectura UI). */
   const [asignacionesPorEmpleado, setAsignacionesPorEmpleado] = useState<Record<string, AsignacionSucursalDiaInfo>>({})
@@ -548,6 +636,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
   const [guardandoCambioSucursal, setGuardandoCambioSucursal] = useState(false)
 
   const [bloqueEditando, setBloqueEditando] = useState<BloqueAgenda | null>(null)
+  const [bloqueNotaEditando, setBloqueNotaEditando] = useState<BloqueAgenda | null>(null)
 
   const isAdmin = isGlobalAdministrator(currentUser)
   const multiBranch = userHasMultiBranchScope(currentUser)
@@ -1158,7 +1247,9 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
       tipo: nuevoBloque.tipo,
       horaInicio,
       horaFin,
+      nota: normalizeBloqueNota(nuevoBloque.nota),
     }
+    // Upsert del array completo: se reutiliza el estado actual para no perder notas de otros bloques.
     const ok = await persistBloquesForDate(selectedDate, [...bloquesAgenda, bloque])
     if (!ok) return
     toast.success(
@@ -1168,21 +1259,25 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
           ? 'Día de descanso marcado'
           : 'Descanso marcado en la agenda',
     )
-    setNuevoBloque((prev) => ({ ...prev, empleadoId: '' }))
+    setNuevoBloque((prev) => ({ ...prev, empleadoId: '', nota: '' }))
   }
 
   const handleEliminarBloque = useCallback(async (id: string) => {
     if (!selectedDate) return
+    // Filtra solo el bloque eliminado; el resto (incl. notas) se reescribe entero.
     const ok = await persistBloquesForDate(selectedDate, bloquesAgenda.filter((b) => b.id !== id))
     if (!ok) return
     setBloqueEditando((cur) => (cur?.id === id ? null : cur))
+    setBloqueNotaEditando((cur) => (cur?.id === id ? null : cur))
   }, [selectedDate, bloquesAgenda, selectedSucursal])
 
   const handleGuardarBloqueEditado = async (actualizado: BloqueAgenda) => {
+    // map conserva el resto de bloques (y sus notas) intactos
     const next = bloquesAgenda.map((b) => (b.id === actualizado.id ? actualizado : b))
     const ok = await persistBloques(next)
     if (!ok) return
     setBloqueEditando(null)
+    setBloqueNotaEditando(null)
     toast.success("Bloque actualizado")
   }
 
@@ -1801,6 +1896,12 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                             className="relative min-h-0 flex-1"
                             style={{ minHeight: `${AGENDA_TIMELINE_H}px` }}
                           >
+                            {(() => {
+                              const bloqueDescanso = bloquesAgenda.find(
+                                (x) => x.empleadoId === empleado.id && esDescansoDiaCompleto(x),
+                              )
+                              const notaDescanso = normalizeBloqueNota(bloqueDescanso?.nota)
+                              return (
                             <div className="relative mx-1.5 flex h-24 items-center justify-center rounded-lg border border-slate-200 bg-slate-50/80 dark:border-slate-700 dark:bg-slate-800/50">
                               <DropdownMenu>
                                 <DropdownMenuTrigger asChild>
@@ -1816,22 +1917,24 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                 <DropdownMenuContent align="end" className="z-[200]">
                                   <DropdownMenuItem
                                     onSelect={() => {
-                                      const b = bloquesAgenda.find(
-                                        (x) => x.empleadoId === empleado.id && esDescansoDiaCompleto(x),
-                                      )
-                                      if (b) setBloqueEditando(b)
+                                      if (bloqueDescanso) setBloqueEditando(bloqueDescanso)
                                     }}
                                   >
                                     <Edit className="h-4 w-4 mr-2" />
                                     Editar
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
+                                    onSelect={() => {
+                                      if (bloqueDescanso) setBloqueNotaEditando(bloqueDescanso)
+                                    }}
+                                  >
+                                    <FileText className="h-4 w-4 mr-2" />
+                                    Editar nota
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
                                     className="text-destructive focus:text-destructive"
                                     onSelect={() => {
-                                      const b = bloquesAgenda.find(
-                                        (x) => x.empleadoId === empleado.id && esDescansoDiaCompleto(x),
-                                      )
-                                      if (b) handleEliminarBloque(b.id)
+                                      if (bloqueDescanso) handleEliminarBloque(bloqueDescanso.id)
                                     }}
                                   >
                                     <X className="h-4 w-4 mr-2" />
@@ -1839,11 +1942,21 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                   </DropdownMenuItem>
                                 </DropdownMenuContent>
                               </DropdownMenu>
-                              <div className="text-center">
+                              <div className="text-center px-2 min-w-0">
                                 <BedDouble className="h-6 w-6 text-slate-400 mx-auto mb-1" />
                                 <p className="text-xs text-slate-600 dark:text-slate-400">Día de descanso</p>
+                                {notaDescanso && (
+                                  <p
+                                    className="text-[10px] text-muted-foreground mt-0.5 max-w-[140px] mx-auto truncate"
+                                    title={notaDescanso}
+                                  >
+                                    {notaDescanso}
+                                  </p>
+                                )}
                               </div>
                             </div>
+                              )
+                            })()}
                           </div>
                         ) : (
                           /* Timeline absoluto — soporta citas solapadas */
@@ -1963,13 +2076,15 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                       horaToMins(bloque.horaInicio!.substring(0, 5))
                                     const topPx = horaToPx(bloque.horaInicio!)
                                     const heightPx = duracionToPx(mins)
+                                    const cardH = Math.max(heightPx, 36)
                                     const LEFT_OFFSET = 36
                                     const isComidaB = bloque.tipo === "comida"
-                                    return (
+                                    const notaBloque = normalizeBloqueNota(bloque.nota)
+                                    const mostrarNotaEnTarjeta = !!notaBloque && cardH >= 52
+                                    const tarjeta = (
                                       <div
-                                        key={bloque.id}
                                         className={cn(
-                                          "absolute z-[15] rounded-md border shadow-sm flex flex-col",
+                                          "absolute z-[15] rounded-md border shadow-sm flex flex-col overflow-hidden",
                                           isComidaB
                                             ? "bg-orange-50/95 dark:bg-orange-950/40 border-orange-300 dark:border-orange-700"
                                             : "bg-slate-100/95 dark:bg-slate-900/60 border-slate-300 dark:border-slate-600",
@@ -1978,7 +2093,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                           top: `${topPx}px`,
                                           left: `${LEFT_OFFSET}px`,
                                           width: `calc(100% - ${LEFT_OFFSET}px)`,
-                                          height: `${Math.max(heightPx, 36)}px`,
+                                          height: `${cardH}px`,
                                         }}
                                         onClick={(e) => e.stopPropagation()}
                                       >
@@ -2016,6 +2131,10 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                                 <Edit className="h-4 w-4 mr-2" />
                                                 Editar
                                               </DropdownMenuItem>
+                                              <DropdownMenuItem onSelect={() => setBloqueNotaEditando(bloque)}>
+                                                <FileText className="h-4 w-4 mr-2" />
+                                                Editar nota
+                                              </DropdownMenuItem>
                                               <DropdownMenuItem
                                                 className="text-destructive focus:text-destructive"
                                                 onSelect={() => handleEliminarBloque(bloque.id)}
@@ -2026,8 +2145,24 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                             </DropdownMenuContent>
                                           </DropdownMenu>
                                         </div>
+                                        {mostrarNotaEnTarjeta && (
+                                          <p className="px-1 pb-0.5 text-[9px] leading-tight text-muted-foreground line-clamp-2 break-words">
+                                            {notaBloque}
+                                          </p>
+                                        )}
                                       </div>
                                     )
+                                    if (notaBloque && !mostrarNotaEnTarjeta) {
+                                      return (
+                                        <Tooltip key={bloque.id}>
+                                          <TooltipTrigger asChild>{tarjeta}</TooltipTrigger>
+                                          <TooltipContent side="right" className="max-w-[220px] text-xs break-words">
+                                            {notaBloque}
+                                          </TooltipContent>
+                                        </Tooltip>
+                                      )
+                                    }
+                                    return <React.Fragment key={bloque.id}>{tarjeta}</React.Fragment>
                                   })}
 
                                 {/* Ausencias parciales — tarjeta con menú (misma columna que la agenda) */}
@@ -2712,6 +2847,31 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
               </div>
             )}
 
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="nuevo-bloque-nota">
+                  Nota <span className="text-muted-foreground font-normal">(opcional)</span>
+                </Label>
+                <span className="text-[11px] tabular-nums text-muted-foreground">
+                  {nuevoBloque.nota.length}/{NOTA_BLOQUE_MAX}
+                </span>
+              </div>
+              <Textarea
+                id="nuevo-bloque-nota"
+                rows={2}
+                maxLength={NOTA_BLOQUE_MAX}
+                value={nuevoBloque.nota}
+                onChange={(e) =>
+                  setNuevoBloque((prev) => ({
+                    ...prev,
+                    nota: e.target.value.slice(0, NOTA_BLOQUE_MAX),
+                  }))
+                }
+                placeholder="Ej. cita médica, regresa a las 3:30"
+                className="min-h-[52px] resize-none text-sm"
+              />
+            </div>
+
             <Button className="w-full" onClick={handleAgregarBloque}>
               <Plus className="mr-2 h-4 w-4" />
               Agregar bloque
@@ -2726,21 +2886,22 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                 {bloquesAgenda.map((bloque) => {
                   const emp = empleadosSucursal.find((e) => e.id === bloque.empleadoId)
                   if (!emp) return null
+                  const notaVisible = normalizeBloqueNota(bloque.nota)
                   return (
                     <div
                       key={bloque.id}
                       className={cn(
-                        "flex items-center justify-between rounded-md border px-3 py-2",
+                        "flex items-start justify-between gap-2 rounded-md border px-3 py-2",
                         bloque.tipo === 'comida'
                           ? "bg-orange-50 border-orange-200 dark:bg-orange-950/20"
                           : "bg-slate-50 border-slate-200 dark:bg-slate-800/50",
                       )}
                     >
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex items-start gap-2 min-w-0">
                         {bloque.tipo === 'comida' ? (
-                          <UtensilsCrossed className="h-4 w-4 text-orange-500 shrink-0" />
+                          <UtensilsCrossed className="h-4 w-4 text-orange-500 shrink-0 mt-0.5" />
                         ) : (
-                          <BedDouble className="h-4 w-4 text-slate-500 shrink-0" />
+                          <BedDouble className="h-4 w-4 text-slate-500 shrink-0 mt-0.5" />
                         )}
                         <div className="min-w-0">
                           <p className="text-sm font-medium truncate">{emp.nombre} {emp.apellido}</p>
@@ -2751,6 +2912,11 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                 ? `Descanso: ${bloque.horaInicio?.substring(0, 5)} – ${bloque.horaFin?.substring(0, 5)}`
                                 : 'Día de descanso'}
                           </p>
+                          {notaVisible && (
+                            <p className="text-[11px] text-muted-foreground/80 mt-0.5 break-words whitespace-pre-wrap leading-snug">
+                              {notaVisible}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <DropdownMenu>
@@ -2763,6 +2929,10 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                           <DropdownMenuItem onSelect={() => setBloqueEditando(bloque)}>
                             <Edit className="h-4 w-4 mr-2" />
                             Editar
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onSelect={() => setBloqueNotaEditando(bloque)}>
+                            <FileText className="h-4 w-4 mr-2" />
+                            Editar nota
                           </DropdownMenuItem>
                           <DropdownMenuItem
                             className="text-destructive focus:text-destructive"
@@ -2795,6 +2965,13 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
         empleados={empleadosSucursal}
         onSave={handleGuardarBloqueEditado}
         onDelete={handleEliminarBloque}
+      />
+
+      <AgendaEditarNotaBloqueDialog
+        bloque={bloqueNotaEditando}
+        open={!!bloqueNotaEditando}
+        onOpenChange={(o) => { if (!o) setBloqueNotaEditando(null) }}
+        onSave={handleGuardarBloqueEditado}
       />
 
       <NuevaCitaDialog
