@@ -58,6 +58,7 @@ export type Database = {
           horario_inicio: string
           horario_fin: string
           dias_trabajo: number[] | null
+          respetar_dias_trabajo: boolean
           comida_inicio: string | null
           comida_fin: string | null
           comision: number
@@ -80,6 +81,7 @@ export type Database = {
           horario_inicio: string
           horario_fin: string
           dias_trabajo?: number[] | null
+          respetar_dias_trabajo?: boolean
           comida_inicio?: string | null
           comida_fin?: string | null
           comision?: number
@@ -102,6 +104,7 @@ export type Database = {
           horario_inicio?: string
           horario_fin?: string
           dias_trabajo?: number[] | null
+          respetar_dias_trabajo?: boolean
           comida_inicio?: string | null
           comida_fin?: string | null
           comision?: number

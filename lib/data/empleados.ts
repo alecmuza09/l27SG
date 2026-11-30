@@ -42,6 +42,11 @@ export interface Empleado {
   horarioFin: string
   /** Días que trabaja: 0=Dom, 1=Lun, ..., 6=Sáb. Los no incluidos son días de descanso. */
   diasTrabajo: number[]
+  /**
+   * Si true, la agenda solo muestra a la empleada en sus `diasTrabajo`
+   * (salvo asignación del día o cita no cancelada).
+   */
+  respetarDiasTrabajo?: boolean
   /** Inicio horario de comida (HH:MM). Opcional. */
   comidaInicio?: string | null
   /** Fin horario de comida (HH:MM). Opcional. */
@@ -187,6 +192,7 @@ export function transformEmpleado(empleado: EmpleadoRow): Empleado {
     horarioInicio: empleado.horario_inicio,
     horarioFin: empleado.horario_fin,
     diasTrabajo: empleado.dias_trabajo || [],
+    respetarDiasTrabajo: empleado.respetar_dias_trabajo === true,
     comidaInicio: normalizarHora(empleado.comida_inicio),
     comidaFin: normalizarHora(empleado.comida_fin),
     activo: empleado.activo,

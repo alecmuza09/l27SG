@@ -115,40 +115,20 @@ export function isSlotDisponiblePorAsignacionSucursal(
   return true
 }
 
-function sinAcentos(s: string): string {
-  return s
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .trim()
-    .toLowerCase()
-}
-
 /**
- * FIX PUNTUAL: hoy ninguna pantalla de agenda respeta `dias_trabajo` (es un campo
- * puramente informativo), así que cualquier empleada activa aparece todos los días
- * sin importar qué días tenga marcados. Eso es invisible para quienes trabajan casi
- * toda la semana, pero rompe visiblemente el caso de Vanesa/Vanessa López, que solo
- * debe aparecer el/los día(s) que tiene marcados (p. ej. solo Sábado). Acepta ambas
- * grafías del nombre ("Vanesa" y "Vanessa").
- *
- * Esto NO generaliza el filtrado por `dias_trabajo` a todo el equipo (para no
- * cambiar el comportamiento actual de otras empleadas ni su forma de almacenarse);
- * es un filtro acotado únicamente a esta empleada por nombre. Si en el futuro se
- * decide aplicar `dias_trabajo` a todas las empleadas, este filtro debe eliminarse
- * a favor de una solución general.
+ * Si `respetarDiasTrabajo` es true, la empleada solo aparece en días de su
+ * `diasTrabajo` (0=dom … 6=sáb). Exenta si tiene asignación en
+ * empleado_sucursal_dia o al menos una cita no cancelada ese día.
  */
-function filtrarSoloDiasTrabajoVanesaLopez(
+function filtrarPorRespetarDiasTrabajo(
   empleados: Empleado[],
   fecha: string,
-  idsConAsignacionDelDia: Set<string>,
+  idsExentos: Set<string>,
 ): Empleado[] {
   const diaSemana = new Date(fecha + "T12:00:00").getDay()
   return empleados.filter((e) => {
-    const nombre = sinAcentos(e.nombre)
-    const esVanesaLopez = (nombre === "vanesa" || nombre === "vanessa") && sinAcentos(e.apellido) === "lopez"
-    if (!esVanesaLopez) return true
-    // empleado_sucursal_dia exists precisely to work a non-regular weekday.
-    if (idsConAsignacionDelDia.has(e.id)) return true
+    if (!e.respetarDiasTrabajo) return true
+    if (idsExentos.has(e.id)) return true
     if (!e.diasTrabajo || e.diasTrabajo.length === 0) return true
     return e.diasTrabajo.includes(diaSemana)
   })
@@ -178,7 +158,7 @@ export async function getEmpleadosParaAgendaPorSucursalYDia(
       return true
     }
 
-    const [{ data: baseAqui }, { data: overridesRows }] = await Promise.all([
+    const [{ data: baseAqui }, { data: overridesRows }, { data: citasRows }] = await Promise.all([
       supabase
         .from("empleados")
         .select("*")
@@ -186,6 +166,12 @@ export async function getEmpleadosParaAgendaPorSucursalYDia(
         .eq("sucursal_id", sucursalId)
         .or("area.is.null,area.neq.oficina"),
       supabase.from("empleado_sucursal_dia").select("empleado_id").eq("fecha", fecha).eq("sucursal_id", sucursalId),
+      supabase
+        .from("citas")
+        .select("empleado_id")
+        .eq("sucursal_id", sucursalId)
+        .eq("fecha", fecha)
+        .neq("estado", "cancelada"),
     ])
 
     const resultMap = new Map<string, (typeof baseAqui)[0]>()
@@ -226,10 +212,11 @@ export async function getEmpleadosParaAgendaPorSucursalYDia(
       if (!e.fechaContratoHasta) return true
       return e.fechaContratoHasta >= fechaAgenda
     })
-    const idsConAsignacionDelDia = new Set(
-      (overridesRows as { empleado_id: string }[] | null)?.map((r) => r.empleado_id) ?? [],
-    )
-    return filtrarSoloDiasTrabajoVanesaLopez(conVigenciaValida, fecha, idsConAsignacionDelDia)
+    const idsExentos = new Set<string>([
+      ...((overridesRows as { empleado_id: string }[] | null)?.map((r) => r.empleado_id) ?? []),
+      ...((citasRows as { empleado_id: string }[] | null)?.map((r) => r.empleado_id) ?? []),
+    ])
+    return filtrarPorRespetarDiasTrabajo(conVigenciaValida, fecha, idsExentos)
   } catch (e) {
     console.error("getEmpleadosParaAgendaPorSucursalYDia:", e)
     return []
