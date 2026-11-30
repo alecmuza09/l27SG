@@ -8,8 +8,10 @@ import { getClientesStats } from './clientes'
 import { getServiciosPopularesRpc } from './reportes-aggregados'
 import {
   diaSemanaFromFecha,
+  getExcepcionesPorEmpleadosYRango,
   getHorariosSemanalesByEmpleadoIds,
   normalizarHoraHHMM,
+  type HorarioExcepcionDia,
   type HorarioSemanalDia,
 } from './empleado-horario-semanal'
 
@@ -61,11 +63,11 @@ function contarDiasLaboralesEmpleado(
   return Math.max(dias, 1)
 }
 
-/** Horas disponibles sumando cada día del período según horario semanal (o fallback base). */
-function contarHorasDisponiblesSemanal(
-  desde: string,
-  hasta: string,
+/** Horas de un día dado (excepción > semanal > base). */
+function horasDelDiaEfectivo(
+  fecha: string,
   filasPorDia: Map<number, HorarioSemanalDia> | undefined,
+  excepcion: HorarioExcepcionDia | undefined,
   horarioBase: { horaInicio: string; horaFin: string },
   diasTrabajoFallback: number[],
 ): number {
@@ -79,25 +81,50 @@ function contarHorasDisponiblesSemanal(
       ? [1, 2, 3, 4, 5, 6]
       : diasTrabajoFallback
 
+  if (excepcion) {
+    if (!excepcion.trabaja) return 0
+    const hi = normalizarHoraHHMM(excepcion.horaInicio) || baseIni
+    const hf = normalizarHoraHHMM(excepcion.horaFin) || baseFin
+    const [hIni, mIni] = hi.split(':').map(Number)
+    const [hFin, mFin] = hf.split(':').map(Number)
+    return Math.max(0, (hFin * 60 + mFin - hIni * 60 - mIni) / 60)
+  }
+
+  const dia = diaSemanaFromFecha(fecha)
+  const fila = filasPorDia?.get(dia)
+  if (fila) {
+    if (!fila.trabaja) return 0
+    const hi = normalizarHoraHHMM(fila.horaInicio) || baseIni
+    const hf = normalizarHoraHHMM(fila.horaFin) || baseFin
+    const [hIni, mIni] = hi.split(':').map(Number)
+    const [hFin, mFin] = hf.split(':').map(Number)
+    return Math.max(0, (hFin * 60 + mFin - hIni * 60 - mIni) / 60)
+  }
+  return diasFb.includes(dia) ? horasBase : 0
+}
+
+/** Horas disponibles sumando cada día del período (excepción > semanal > base). */
+function contarHorasDisponiblesSemanal(
+  desde: string,
+  hasta: string,
+  filasPorDia: Map<number, HorarioSemanalDia> | undefined,
+  horarioBase: { horaInicio: string; horaFin: string },
+  diasTrabajoFallback: number[],
+  excepcionesPorFecha?: Map<string, HorarioExcepcionDia>,
+): number {
   const ini = new Date(desde + 'T12:00:00')
   const fin = new Date(hasta + 'T12:00:00')
   let horas = 0
   const cur = new Date(ini)
   while (cur <= fin) {
     const fecha = localFmt(cur)
-    const dia = diaSemanaFromFecha(fecha)
-    const fila = filasPorDia?.get(dia)
-    if (fila) {
-      if (fila.trabaja) {
-        const hi = normalizarHoraHHMM(fila.horaInicio) || baseIni
-        const hf = normalizarHoraHHMM(fila.horaFin) || baseFin
-        const [hIni, mIni] = hi.split(':').map(Number)
-        const [hFin, mFin] = hf.split(':').map(Number)
-        horas += Math.max(0, (hFin * 60 + mFin - hIni * 60 - mIni) / 60)
-      }
-    } else if (diasFb.includes(dia)) {
-      horas += horasBase
-    }
+    horas += horasDelDiaEfectivo(
+      fecha,
+      filasPorDia,
+      excepcionesPorFecha?.get(fecha),
+      horarioBase,
+      diasTrabajoFallback,
+    )
     cur.setDate(cur.getDate() + 1)
   }
   return Math.max(horas, 1)
@@ -703,9 +730,16 @@ export async function getTopEmpleadosFromDB(
     const algunHorarioSemanal = empleados.some(
       (e) => sucursales.find((s) => s.id === e.sucursalId)?.usarHorarioSemanal,
     )
-    const horariosSemanales = algunHorarioSemanal
-      ? await getHorariosSemanalesByEmpleadoIds(empleados.map((e) => e.id))
-      : new Map<string, Map<number, HorarioSemanalDia>>()
+    const empIds = empleados.map((e) => e.id)
+    const [horariosSemanales, excepcionesRango] = algunHorarioSemanal
+      ? await Promise.all([
+          getHorariosSemanalesByEmpleadoIds(empIds),
+          getExcepcionesPorEmpleadosYRango(empIds, desde, hasta),
+        ])
+      : [
+          new Map<string, Map<number, HorarioSemanalDia>>(),
+          new Map<string, Map<string, HorarioExcepcionDia>>(),
+        ]
 
     const productividad = await Promise.all(
       empleados.map(async (empleado) => {
@@ -731,6 +765,7 @@ export async function getTopEmpleadosFromDB(
             horariosSemanales.get(empleado.id),
             { horaInicio: empleado.horarioInicio, horaFin: empleado.horarioFin },
             empleado.diasTrabajo,
+            excepcionesRango.get(empleado.id),
           )
         } else {
           const diasLaborales = contarDiasLaboralesEmpleado(desde, hasta, empleado.diasTrabajo)

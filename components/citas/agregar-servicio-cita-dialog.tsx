@@ -45,8 +45,18 @@ import { ChevronsUpDown, Loader2, ListPlus } from "lucide-react"
 import { toast } from "sonner"
 import { createCita, type Cita } from "@/lib/data/citas"
 import { getServiciosActivosFromDB, type Servicio } from "@/lib/data/servicios"
-import { getEmpleadosParaAgendaPorSucursalYDia, type Empleado } from "@/lib/data/empleado-sucursal-dia"
+import { getEmpleadosParaAgendaPorSucursalYDia, getAsignacionesPorFecha } from "@/lib/data/empleado-sucursal-dia"
+import { type Empleado } from "@/lib/data/empleados"
+import {
+  citaFueraDeHorario,
+  diaSemanaFromFecha,
+  getExcepcionesPorFecha,
+  getHorariosSemanalesByEmpleadoIds,
+  resolverHorarioEfectivo,
+} from "@/lib/data/empleado-horario-semanal"
+import { getSucursalByIdFromDB } from "@/lib/data/sucursales"
 import { getCurrentUser } from "@/lib/auth"
+import { formatHora12 } from "@/lib/utils"
 
 const SLOT_TIMES = Array.from({ length: 23 }, (_, i) => {
   const hour = Math.floor(i / 2) + 9
@@ -101,6 +111,8 @@ export function AgregarServicioCitaDialog({
   const [horaInicio, setHoraInicio] = useState("")
   const [isSaving, setIsSaving] = useState(false)
   const [overlapHorarioOpen, setOverlapHorarioOpen] = useState(false)
+  const [fueraHorarioOpen, setFueraHorarioOpen] = useState(false)
+  const [fueraHorarioMsg, setFueraHorarioMsg] = useState("")
   const [servicioPopoverOpen, setServicioPopoverOpen] = useState(false)
 
   useEffect(() => {
@@ -130,7 +142,10 @@ export function AgregarServicioCitaDialog({
   }, [open, citaBase, sucursalId, fecha])
 
   useEffect(() => {
-    if (!open) setOverlapHorarioOpen(false)
+    if (!open) {
+      setOverlapHorarioOpen(false)
+      setFueraHorarioOpen(false)
+    }
   }, [open])
 
   const servicioSel = servicios.find((s) => s.id === servicioId)
@@ -149,6 +164,36 @@ export function AgregarServicioCitaDialog({
         mins(c.horaFin || c.horaInicio),
       )
     })
+  }
+
+  async function detectarFueraDeHorario(): Promise<string | null> {
+    const suc = await getSucursalByIdFromDB(sucursalId)
+    if (!suc?.usarHorarioSemanal || !servicioSel) return null
+    const emp = empleados.find((e) => e.id === empleadoId)
+    if (!emp) return null
+    const [horarios, asignaciones, excepciones] = await Promise.all([
+      getHorariosSemanalesByEmpleadoIds([emp.id]),
+      getAsignacionesPorFecha(fecha),
+      getExcepcionesPorFecha(fecha),
+    ])
+    const dia = diaSemanaFromFecha(fecha)
+    const horaNorm = horaInicio.substring(0, 5)
+    let totalM = mins(horaNorm) + servicioSel.duracion
+    totalM = Math.min(Math.max(totalM, 0), 23 * 60 + 59)
+    const finNueva = `${String(Math.floor(totalM / 60)).padStart(2, "0")}:${String(totalM % 60).padStart(2, "0")}`
+    const horario = resolverHorarioEfectivo({
+      usarHorarioSemanal: true,
+      horarioBase: { horaInicio: emp.horarioInicio, horaFin: emp.horarioFin },
+      filaSemanal: horarios.get(emp.id)?.get(dia),
+      excepcion: excepciones.get(emp.id) ?? null,
+      asignacionDia: asignaciones.get(emp.id) ?? null,
+    })
+    if (!citaFueraDeHorario(horaNorm, finNueva, horario)) return null
+    const nombre = `${emp.nombre} ${emp.apellido}`.trim()
+    if (horario.esDescansoSemanal || !horario.trabaja) {
+      return `${nombre} tiene día de descanso ese día.`
+    }
+    return `${nombre} está fuera de su horario de ese día: ${formatHora12(horario.horaInicio)} a ${formatHora12(horario.horaFin)}`
   }
 
   const ejecutarGuardado = async () => {
@@ -184,6 +229,21 @@ export function AgregarServicioCitaDialog({
     await onSuccess()
   }
 
+  const continuarTrasAvisos = async () => {
+    setIsSaving(true)
+    try {
+      const fueraMsg = await detectarFueraDeHorario()
+      if (fueraMsg) {
+        setFueraHorarioMsg(fueraMsg)
+        setFueraHorarioOpen(true)
+        return
+      }
+      await ejecutarGuardado()
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
   const handleGuardar = async () => {
     if (!citaBase) return
     if (!servicioId || !empleadoId || !horaInicio) {
@@ -195,13 +255,7 @@ export function AgregarServicioCitaDialog({
       setOverlapHorarioOpen(true)
       return
     }
-
-    setIsSaving(true)
-    try {
-      await ejecutarGuardado()
-    } finally {
-      setIsSaving(false)
-    }
+    await continuarTrasAvisos()
   }
 
   const handleOverlapContinue = () => {
@@ -216,6 +270,11 @@ export function AgregarServicioCitaDialog({
       return
     }
     setOverlapHorarioOpen(false)
+    void continuarTrasAvisos()
+  }
+
+  const handleFueraHorarioContinue = () => {
+    setFueraHorarioOpen(false)
     void (async () => {
       setIsSaving(true)
       try {
@@ -413,6 +472,20 @@ export function AgregarServicioCitaDialog({
             <AlertDialogCancel>Cancelar</AlertDialogCancel>
             <AlertDialogAction type="button" onClick={() => handleOverlapContinue()}>
               Continuar
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog open={fueraHorarioOpen} onOpenChange={setFueraHorarioOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Fuera de horario</AlertDialogTitle>
+            <AlertDialogDescription>{fueraHorarioMsg}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Elegir otra hora</AlertDialogCancel>
+            <AlertDialogAction type="button" onClick={() => handleFueraHorarioContinue()}>
+              Agendar de todos modos
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

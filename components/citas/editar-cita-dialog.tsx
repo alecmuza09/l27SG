@@ -19,6 +19,7 @@ import { type Empleado } from "@/lib/data/empleados"
 import {
   citaFueraDeHorario,
   diaSemanaFromFecha,
+  getExcepcionesPorFecha,
   getHorariosSemanalesByEmpleadoIds,
   resolverHorarioEfectivo,
 } from "@/lib/data/empleado-horario-semanal"
@@ -237,15 +238,17 @@ export function EditarCitaDialog({
       if (sucursalForm?.usarHorarioSemanal) {
         const emp = empleados.find((e) => e.id === citaForm.empleadoId)
         if (emp) {
-          const [horarios, asignaciones] = await Promise.all([
+          const [horarios, asignaciones, excepciones] = await Promise.all([
             getHorariosSemanalesByEmpleadoIds([emp.id]),
             getAsignacionesPorFecha(citaForm.fecha),
+            getExcepcionesPorFecha(citaForm.fecha),
           ])
           const dia = diaSemanaFromFecha(citaForm.fecha)
           const horario = resolverHorarioEfectivo({
             usarHorarioSemanal: true,
             horarioBase: { horaInicio: emp.horarioInicio, horaFin: emp.horarioFin },
             filaSemanal: horarios.get(emp.id)?.get(dia),
+            excepcion: excepciones.get(emp.id) ?? null,
             asignacionDia: asignaciones.get(emp.id) ?? null,
           })
           if (citaFueraDeHorario(horaNorm, finNueva, horario)) {

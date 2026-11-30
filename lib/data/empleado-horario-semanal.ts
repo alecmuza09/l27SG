@@ -1,8 +1,9 @@
 /**
- * Horario semanal por empleada (empleado_horario_semanal).
+ * Horario semanal por empleada + excepciones por fecha.
  * Activo solo cuando la sucursal tiene usar_horario_semanal = true.
  */
 
+import type { RealtimeChannel } from "@supabase/supabase-js"
 import { supabase } from "@/lib/supabase/client"
 
 /** Subconjunto de AsignacionSucursalDiaInfo para no crear ciclo con empleado-sucursal-dia. */
@@ -18,14 +19,23 @@ export interface HorarioSemanalDia {
   horaFin: string | null
 }
 
-export type FuenteHorarioEfectivo = "asignacion_parcial" | "semanal" | "base"
+/** Override puntual por (empleado_id, fecha). Aplica en cualquier sucursal ese día. */
+export interface HorarioExcepcionDia {
+  empleadoId: string
+  fecha: string
+  trabaja: boolean
+  horaInicio: string | null
+  horaFin: string | null
+  nota: string | null
+}
+
+export type FuenteHorarioEfectivo = "asignacion_parcial" | "excepcion" | "semanal" | "base"
 
 export interface HorarioEfectivo {
   horaInicio: string
   horaFin: string
-  /** false solo cuando hay fila semanal con trabaja=false (y no override parcial). */
   trabaja: boolean
-  /** true cuando la fuente semanal dice descanso ese día. */
+  /** true cuando la fuente efectiva dice descanso ese día (semanal o excepción). */
   esDescansoSemanal: boolean
   fuente: FuenteHorarioEfectivo
 }
@@ -57,6 +67,24 @@ function mapRow(row: {
     trabaja: row.trabaja !== false,
     horaInicio: normalizarHoraHHMM(row.hora_inicio),
     horaFin: normalizarHoraHHMM(row.hora_fin),
+  }
+}
+
+function mapExcepcion(row: {
+  empleado_id: string
+  fecha: string
+  trabaja: boolean
+  hora_inicio: string | null
+  hora_fin: string | null
+  nota: string | null
+}): HorarioExcepcionDia {
+  return {
+    empleadoId: row.empleado_id,
+    fecha: String(row.fecha).split("T")[0],
+    trabaja: row.trabaja !== false,
+    horaInicio: normalizarHoraHHMM(row.hora_inicio),
+    horaFin: normalizarHoraHHMM(row.hora_fin),
+    nota: row.nota?.trim() ? row.nota.trim() : null,
   }
 }
 
@@ -151,10 +179,164 @@ export async function upsertHorariosSemanales(
   }
 }
 
+/** Excepciones de una fecha → Map<empleadoId, excepcion> */
+export async function getExcepcionesPorFecha(
+  fecha: string,
+): Promise<Map<string, HorarioExcepcionDia>> {
+  const map = new Map<string, HorarioExcepcionDia>()
+  if (!fecha) return map
+  try {
+    const { data, error } = await (supabase as any)
+      .from("empleado_horario_excepcion")
+      .select("empleado_id, fecha, trabaja, hora_inicio, hora_fin, nota")
+      .eq("fecha", fecha)
+
+    if (error || !data) return map
+    for (const row of data as {
+      empleado_id: string
+      fecha: string
+      trabaja: boolean
+      hora_inicio: string | null
+      hora_fin: string | null
+      nota: string | null
+    }[]) {
+      map.set(row.empleado_id, mapExcepcion(row))
+    }
+    return map
+  } catch {
+    return map
+  }
+}
+
+/** Excepciones en un rango → Map<empleadoId, Map<fecha, excepcion>> */
+export async function getExcepcionesPorEmpleadosYRango(
+  empleadoIds: string[],
+  fechaDesde: string,
+  fechaHasta: string,
+): Promise<Map<string, Map<string, HorarioExcepcionDia>>> {
+  const result = new Map<string, Map<string, HorarioExcepcionDia>>()
+  if (empleadoIds.length === 0) return result
+  try {
+    const { data, error } = await (supabase as any)
+      .from("empleado_horario_excepcion")
+      .select("empleado_id, fecha, trabaja, hora_inicio, hora_fin, nota")
+      .in("empleado_id", empleadoIds)
+      .gte("fecha", fechaDesde)
+      .lte("fecha", fechaHasta)
+
+    if (error || !data) return result
+    for (const row of data as {
+      empleado_id: string
+      fecha: string
+      trabaja: boolean
+      hora_inicio: string | null
+      hora_fin: string | null
+      nota: string | null
+    }[]) {
+      const ex = mapExcepcion(row)
+      let byFecha = result.get(ex.empleadoId)
+      if (!byFecha) {
+        byFecha = new Map()
+        result.set(ex.empleadoId, byFecha)
+      }
+      byFecha.set(ex.fecha, ex)
+    }
+    return result
+  } catch {
+    return result
+  }
+}
+
+export async function upsertExcepcionHorario(params: {
+  empleadoId: string
+  fecha: string
+  trabaja: boolean
+  horaInicio?: string | null
+  horaFin?: string | null
+  nota?: string | null
+}): Promise<{ success: boolean; error?: string }> {
+  try {
+    const payload = {
+      empleado_id: params.empleadoId,
+      fecha: params.fecha,
+      trabaja: params.trabaja,
+      hora_inicio: params.trabaja ? normalizarHoraHHMM(params.horaInicio) : null,
+      hora_fin: params.trabaja ? normalizarHoraHHMM(params.horaFin) : null,
+      nota: params.nota != null && String(params.nota).trim() ? String(params.nota).trim() : null,
+      updated_at: new Date().toISOString(),
+    }
+    const { error } = await (supabase as any).from("empleado_horario_excepcion").upsert(payload, {
+      onConflict: "empleado_id,fecha",
+    })
+    if (error) return { success: false, error: error.message }
+    return { success: true }
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : "Error inesperado"
+    return { success: false, error: msg }
+  }
+}
+
+export async function eliminarExcepcionHorario(
+  empleadoId: string,
+  fecha: string,
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const { error } = await (supabase as any)
+      .from("empleado_horario_excepcion")
+      .delete()
+      .eq("empleado_id", empleadoId)
+      .eq("fecha", fecha)
+    if (error) return { success: false, error: error.message }
+    return { success: true }
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : "Error inesperado"
+    return { success: false, error: msg }
+  }
+}
+
+/** Realtime: cualquier cambio de excepción en esa fecha (aplica en todas las sucursales). */
+export function subscribeExcepcionesHorarioRealtime(
+  fecha: string,
+  onRemoteChange: () => void,
+): RealtimeChannel {
+  const channel = supabase
+    .channel(`realtime:empleado_horario_excepcion:${fecha}`)
+    .on(
+      "postgres_changes",
+      {
+        event: "*",
+        schema: "public",
+        table: "empleado_horario_excepcion",
+        filter: `fecha=eq.${fecha}`,
+      },
+      () => {
+        onRemoteChange()
+      },
+    )
+    .subscribe((status) => {
+      if (status === "CHANNEL_ERROR") {
+        console.warn(
+          "subscribeExcepcionesHorarioRealtime: canal en error (¿Realtime activado para empleado_horario_excepcion?)",
+        )
+      }
+    })
+  return channel
+}
+
+export async function unsubscribeExcepcionesHorarioRealtime(
+  channel: RealtimeChannel,
+): Promise<void> {
+  await supabase.removeChannel(channel)
+}
+
+/**
+ * Prioridad: asignación parcial con horas > excepción por fecha > semanal > base.
+ */
 export function resolverHorarioEfectivo(params: {
   usarHorarioSemanal: boolean
   horarioBase: { horaInicio: string; horaFin: string }
   filaSemanal: HorarioSemanalDia | null | undefined
+  excepcion?: HorarioExcepcionDia | null
   asignacionDia?: AsignacionHorarioDia | null
 }): HorarioEfectivo {
   const baseIni = normalizarHoraHHMM(params.horarioBase.horaInicio) || "09:00"
@@ -169,6 +351,17 @@ export function resolverHorarioEfectivo(params: {
       trabaja: true,
       esDescansoSemanal: false,
       fuente: "asignacion_parcial",
+    }
+  }
+
+  if (params.usarHorarioSemanal && params.excepcion) {
+    const trabaja = params.excepcion.trabaja !== false
+    return {
+      horaInicio: normalizarHoraHHMM(params.excepcion.horaInicio) || baseIni,
+      horaFin: normalizarHoraHHMM(params.excepcion.horaFin) || baseFin,
+      trabaja,
+      esDescansoSemanal: !trabaja,
+      fuente: "excepcion",
     }
   }
 
@@ -194,9 +387,8 @@ export function resolverHorarioEfectivo(params: {
 
 /**
  * ¿La cita queda fuera del horario efectivo?
- * - Si trabaja=false (descanso semanal): TODAS las citas cuentan como fuera.
+ * - Si trabaja=false: TODAS las citas cuentan como fuera.
  * - Si empieza antes de horaInicio o termina después de horaFin: fuera.
- * Horas se normalizan a HH:MM antes de comparar.
  */
 export function citaFueraDeHorario(
   citaHoraInicio: string,

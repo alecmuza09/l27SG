@@ -404,6 +404,41 @@ export type Database = {
           updated_at?: string
         }
       }
+      empleado_horario_excepcion: {
+        Row: {
+          id: string
+          empleado_id: string
+          fecha: string
+          trabaja: boolean
+          hora_inicio: string | null
+          hora_fin: string | null
+          nota: string | null
+          created_at: string
+          updated_at: string
+        }
+        Insert: {
+          id?: string
+          empleado_id: string
+          fecha: string
+          trabaja?: boolean
+          hora_inicio?: string | null
+          hora_fin?: string | null
+          nota?: string | null
+          created_at?: string
+          updated_at?: string
+        }
+        Update: {
+          id?: string
+          empleado_id?: string
+          fecha?: string
+          trabaja?: boolean
+          hora_inicio?: string | null
+          hora_fin?: string | null
+          nota?: string | null
+          created_at?: string
+          updated_at?: string
+        }
+      }
     }
   }
 }

@@ -6,6 +6,7 @@ import { supabase } from "@/lib/supabase/client"
 import { transformEmpleado, type Empleado } from "@/lib/data/empleados"
 import {
   diaSemanaFromFecha,
+  getExcepcionesPorFecha,
   getHorariosSemanalesByEmpleadoIds,
 } from "@/lib/data/empleado-horario-semanal"
 
@@ -139,20 +140,26 @@ function filtrarPorRespetarDiasTrabajo(
 }
 
 /**
- * Con usar_horario_semanal: si hay fila ese día, manda `trabaja`
- * (exenta si asignación o cita no cancelada). Sin fila → respetarDiasTrabajo legacy.
+ * Con usar_horario_semanal:
+ * - Si hay fila semanal ese día → incluir siempre (trabaja true o false; la UI clasifica descanso).
+ * - Si hay excepción trabaja=true → incluir.
+ * - Sin fila → respetarDiasTrabajo legacy (idsExentos siguen aplicando).
  */
 function filtrarVisibilidadConHorarioSemanal(
   empleados: Empleado[],
   fecha: string,
   idsExentos: Set<string>,
   horariosPorEmpleado: Map<string, Map<number, { trabaja: boolean }>>,
+  excepcionesPorEmpleado: Map<string, { trabaja: boolean }>,
 ): Empleado[] {
   const diaSemana = diaSemanaFromFecha(fecha)
   return empleados.filter((e) => {
     if (idsExentos.has(e.id)) return true
+    const ex = excepcionesPorEmpleado.get(e.id)
+    // Cualquier excepción (trabaja o descanso) debe verse en la agenda ese día.
+    if (ex) return true
     const fila = horariosPorEmpleado.get(e.id)?.get(diaSemana)
-    if (fila) return fila.trabaja !== false
+    if (fila) return true
     if (!e.respetarDiasTrabajo) return true
     if (!e.diasTrabajo || e.diasTrabajo.length === 0) return true
     return e.diasTrabajo.includes(diaSemana)
@@ -255,8 +262,18 @@ export async function getEmpleadosParaAgendaPorSucursalYDia(
     }
 
     if (usarHorarioSemanal) {
-      const horarios = await getHorariosSemanalesByEmpleadoIds(conVigenciaValida.map((e) => e.id))
-      return filtrarVisibilidadConHorarioSemanal(conVigenciaValida, fecha, idsExentos, horarios)
+      const ids = conVigenciaValida.map((e) => e.id)
+      const [horarios, excepciones] = await Promise.all([
+        getHorariosSemanalesByEmpleadoIds(ids),
+        getExcepcionesPorFecha(fecha),
+      ])
+      return filtrarVisibilidadConHorarioSemanal(
+        conVigenciaValida,
+        fecha,
+        idsExentos,
+        horarios,
+        excepciones,
+      )
     }
 
     return filtrarPorRespetarDiasTrabajo(conVigenciaValida, fecha, idsExentos)

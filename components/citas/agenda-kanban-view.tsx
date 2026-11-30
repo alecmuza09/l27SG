@@ -31,10 +31,16 @@ import {
 import {
   citaFueraDeHorario,
   diaSemanaFromFecha,
+  eliminarExcepcionHorario,
+  getExcepcionesPorFecha,
   getHorariosSemanalesByEmpleadoIds,
   resolverHorarioEfectivo,
   slotEnHorarioEfectivo,
+  subscribeExcepcionesHorarioRealtime,
+  unsubscribeExcepcionesHorarioRealtime,
+  upsertExcepcionHorario,
   type HorarioEfectivo,
+  type HorarioExcepcionDia,
   type HorarioSemanalDia,
 } from "@/lib/data/empleado-horario-semanal"
 import {
@@ -251,6 +257,7 @@ function bloqueTieneVentanaHoraria(b: Pick<BloqueAgenda, "horaInicio" | "horaFin
   return b.horaFin.substring(0, 5) > b.horaInicio.substring(0, 5)
 }
 
+/** Descanso de día completo en agenda_bloques (manual). Prioridad absoluta sobre semanal/excepción. */
 function esDescansoDiaCompleto(b: BloqueAgenda): boolean {
   return b.tipo === "descanso" && !bloqueTieneVentanaHoraria(b)
 }
@@ -653,8 +660,19 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
   const [horariosSemanalesPorEmpleado, setHorariosSemanalesPorEmpleado] = useState<
     Map<string, Map<number, HorarioSemanalDia>>
   >(() => new Map())
+  /** Excepciones por fecha (empleado_id → excepción). */
+  const [excepcionesPorEmpleado, setExcepcionesPorEmpleado] = useState<
+    Record<string, HorarioExcepcionDia>
+  >({})
   /** Fecha/sucursal a la que pertenecen los datos ya pintados (solo se actualiza en el commit atómico). */
   const [agendaDatosKey, setAgendaDatosKey] = useState<{ fecha: string; sucursalId: string } | null>(null)
+  const [siTrabajaHoyEmpleado, setSiTrabajaHoyEmpleado] = useState<Empleado | null>(null)
+  const [siTrabajaHoraInicio, setSiTrabajaHoraInicio] = useState("09:00")
+  const [siTrabajaHoraFin, setSiTrabajaHoraFin] = useState("18:00")
+  const [guardandoSiTrabaja, setGuardandoSiTrabaja] = useState(false)
+  const [notaExcepcionEmpleado, setNotaExcepcionEmpleado] = useState<Empleado | null>(null)
+  const [notaExcepcionTexto, setNotaExcepcionTexto] = useState("")
+  const [guardandoNotaExcepcion, setGuardandoNotaExcepcion] = useState(false)
   const [fueraHorarioPending, setFueraHorarioPending] = useState<{
     time: string
     empleadoId: string
@@ -746,10 +764,17 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
         usarHorarioSemanal: usarHorarioSemanalVista,
         horarioBase: { horaInicio: empleado.horarioInicio, horaFin: empleado.horarioFin },
         filaSemanal: fila,
+        excepcion: excepcionesPorEmpleado[empleado.id] ?? null,
         asignacionDia: asignacionesPorEmpleado[empleado.id] ?? null,
       })
     },
-    [fechaDatosAgenda, horariosSemanalesPorEmpleado, usarHorarioSemanalVista, asignacionesPorEmpleado],
+    [
+      fechaDatosAgenda,
+      horariosSemanalesPorEmpleado,
+      usarHorarioSemanalVista,
+      excepcionesPorEmpleado,
+      asignacionesPorEmpleado,
+    ],
   )
 
   useEffect(() => {
@@ -767,6 +792,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
           setEmpleadosSucursal([])
           setAsignacionesPorEmpleado({})
           setHorariosSemanalesPorEmpleado(new Map())
+          setExcepcionesPorEmpleado({})
           setCitas([])
           setAusencias([])
           setPagosDelDia([])
@@ -783,7 +809,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
       if (primeraCarga) setIsLoadingCitas(true)
 
       try {
-        const [emps, ovMap, citasData, ausenciasData, pagosData, gastosData, bloquesList] =
+        const [emps, ovMap, citasData, ausenciasData, pagosData, gastosData, bloquesList, excepcionesMap] =
           await Promise.all([
             getEmpleadosParaAgendaPorSucursalYDia(debouncedSucursal, debouncedDate),
             getAsignacionesPorFecha(debouncedDate),
@@ -792,6 +818,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
             getPagosFromDB(debouncedSucursal, debouncedDate),
             getGastosFromDB(debouncedDate, debouncedSucursal),
             getAgendaBloquesFromDB(debouncedSucursal, debouncedDate),
+            getExcepcionesPorFecha(debouncedDate),
           ])
         if (cancelled) return
 
@@ -833,6 +860,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
         setEmpleadosSucursal(emps)
         setAsignacionesPorEmpleado(Object.fromEntries(ovMap))
         setHorariosSemanalesPorEmpleado(horarios)
+        setExcepcionesPorEmpleado(Object.fromEntries(excepcionesMap))
         setCitas(citasData)
         setAusencias(ausenciasEnriquecidas)
         setPagosDelDia(pagosSinGcOnline)
@@ -846,6 +874,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
         setEmpleadosSucursal([])
         setAsignacionesPorEmpleado({})
         setHorariosSemanalesPorEmpleado(new Map())
+        setExcepcionesPorEmpleado({})
         setCitas([])
         setAusencias([])
         setPagosDelDia([])
@@ -933,21 +962,81 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
     return empleadosSucursal.filter((emp) => isEmpleadoDeVacaciones(emp.id, fechaDatosAgenda))
   }, [empleadosSucursal, fechaDatosAgenda, vacaciones])
 
+  /**
+   * Tarjeta automática de descanso semanal.
+   * Solo si NO hay bloque manual de descanso día completo en agenda_bloques
+   * (ese bloque tiene prioridad absoluta y no se toca ni se sustituye).
+   * Tampoco si hay vacaciones, ausencia día completo, asignación o citas.
+   */
+  const esDescansoSemanalAutomatico = useCallback(
+    (empleado: Empleado): boolean => {
+      if (!usarHorarioSemanalVista) return false
+      // Bloque manual en agenda_bloques gana siempre: no dibujar automático encima.
+      if (bloquesAgenda.some((b) => b.empleadoId === empleado.id && esDescansoDiaCompleto(b))) {
+        return false
+      }
+      if (isEmpleadoDeVacaciones(empleado.id, fechaDatosAgenda)) return false
+      const ausenciasEmp = ausencias.filter(
+        (a) =>
+          a.empleadoId === empleado.id &&
+          (a.estatus === "aprobada" || a.estatus === "pendiente"),
+      )
+      if (ausenciasEmp.some((a) => !a.horaInicio && !a.horaFin)) return false
+      if (asignacionesPorEmpleado[empleado.id]) return false
+      const fechaCitas = agendaDatosKey?.fecha
+      const sucCitas = agendaDatosKey?.sucursalId
+      const tieneCitas =
+        !!fechaCitas &&
+        !!sucCitas &&
+        citas.some(
+          (c) =>
+            c.empleadoId === empleado.id &&
+            c.fecha === fechaCitas &&
+            c.sucursalId === sucCitas &&
+            c.estado !== "cancelada",
+        )
+      if (tieneCitas) return false
+      const horario = getHorarioEfectivoEmpleado(empleado)
+      return !horario.trabaja
+    },
+    [
+      usarHorarioSemanalVista,
+      bloquesAgenda,
+      fechaDatosAgenda,
+      ausencias,
+      asignacionesPorEmpleado,
+      agendaDatosKey,
+      citas,
+      getHorarioEfectivoEmpleado,
+      vacaciones,
+    ],
+  )
+
+  /** Descanso del día: bloque manual primero; automático solo si no hay bloque. */
   const empleadosEnDescansoHoy = useMemo(() => {
-    return empleadosSucursal.filter(
-      (emp) =>
-        !isEmpleadoDeVacaciones(emp.id, fechaDatosAgenda) &&
-        bloquesAgenda.some((b) => b.empleadoId === emp.id && esDescansoDiaCompleto(b))
-    )
-  }, [empleadosSucursal, fechaDatosAgenda, vacaciones, bloquesAgenda])
+    return empleadosSucursal.filter((emp) => {
+      if (isEmpleadoDeVacaciones(emp.id, fechaDatosAgenda)) return false
+      const bloqueDescanso = bloquesAgenda.some(
+        (b) => b.empleadoId === emp.id && esDescansoDiaCompleto(b),
+      )
+      if (bloqueDescanso) return true
+      return esDescansoSemanalAutomatico(emp)
+    })
+  }, [
+    empleadosSucursal,
+    fechaDatosAgenda,
+    vacaciones,
+    bloquesAgenda,
+    esDescansoSemanalAutomatico,
+  ])
 
   const empleadosDisponibles = useMemo(() => {
+    const idsDescanso = new Set(empleadosEnDescansoHoy.map((e) => e.id))
     return empleadosSucursal.filter(
       (emp) =>
-        !isEmpleadoDeVacaciones(emp.id, fechaDatosAgenda) &&
-        !bloquesAgenda.some((b) => b.empleadoId === emp.id && esDescansoDiaCompleto(b))
+        !isEmpleadoDeVacaciones(emp.id, fechaDatosAgenda) && !idsDescanso.has(emp.id),
     )
-  }, [empleadosSucursal, fechaDatosAgenda, vacaciones, bloquesAgenda])
+  }, [empleadosSucursal, fechaDatosAgenda, vacaciones, empleadosEnDescansoHoy])
 
   // Solo realtime: la carga inicial de bloques va en loadAgendaDia (commit atómico).
   useEffect(() => {
@@ -966,6 +1055,17 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
       void unsubscribeAgendaBloquesRealtime(channel)
     }
   }, [debouncedSucursal, debouncedDate])
+
+  // Realtime excepciones por fecha (válidas en cualquier sucursal ese día).
+  useEffect(() => {
+    if (!debouncedDate || !usarHorarioSemanalVista) return
+    const channel = subscribeExcepcionesHorarioRealtime(debouncedDate, () => {
+      setEmpleadosAgendaTick((t) => t + 1)
+    })
+    return () => {
+      void unsubscribeExcepcionesHorarioRealtime(channel)
+    }
+  }, [debouncedDate, usarHorarioSemanalVista])
 
   // Filtra por la fecha/sucursal del último commit — no por debouncedDate en tránsito
   // (si no, al avanzar el debounce las citas quedan en 0 hasta que llega el fetch).
@@ -1387,6 +1487,18 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
     toast.success("Bloque actualizado")
   }
 
+  const enrichAusenciasList = useCallback(
+    (data: Ausencia[]) =>
+      data.map((a) => {
+        const emp = empleadosSucursal.find((e) => e.id === a.empleadoId)
+        return {
+          ...a,
+          empleadoNombre: emp ? `${emp.nombre} ${emp.apellido}` : (a.empleadoNombre ?? ""),
+        }
+      }),
+    [empleadosSucursal],
+  )
+
   const aplicarAusenciasDelServidor = async () => {
     if (!selectedDate) return
     try {
@@ -1767,7 +1879,13 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                       const citasEmpleado = citasFiltradas.filter((c) => c.empleadoId === empleado.id)
                       const citasEmpleadoAgenda = citasEmpleado.filter(citaOcupaFranjaEnAgenda)
                       const vacacionEmpleado = isEmpleadoDeVacaciones(empleado.id, fechaDatosAgenda)
-                      const descansoHoy = bloquesAgenda.some((b) => b.empleadoId === empleado.id && esDescansoDiaCompleto(b))
+                      // Prioridad: bloque manual agenda_bloques > tarjeta automática (semanal/excepción).
+                      const bloqueDescansoHoy = bloquesAgenda.find(
+                        (b) => b.empleadoId === empleado.id && esDescansoDiaCompleto(b),
+                      )
+                      const descansoAutomaticoHoy =
+                        !bloqueDescansoHoy && esDescansoSemanalAutomatico(empleado)
+                      const descansoHoy = !!(bloqueDescansoHoy || descansoAutomaticoHoy)
                       const ausenciasEmp = getAusenciasEmpleadoHoy(empleado.id)
                       const ausenciaDiaCompleto = ausenciasEmp.find(a => !a.horaInicio && !a.horaFin)
                       const noDisponible = !!(vacacionEmpleado || descansoHoy || ausenciaDiaCompleto)
@@ -1777,9 +1895,11 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                         asignacionHoy != null &&
                         empleado.sucursalId !== selectedSucursal
                       const horarioEfectivo = getHorarioEfectivoEmpleado(empleado)
+                      const excepcionHoy = excepcionesPorEmpleado[empleado.id]
+                      const tieneExcepcionTrabaja = excepcionHoy?.trabaja === true
                       const esDescansoSemanalConCitas =
                         usarHorarioSemanalVista &&
-                        horarioEfectivo.esDescansoSemanal &&
+                        !horarioEfectivo.trabaja &&
                         !vacacionEmpleado &&
                         !descansoHoy &&
                         !ausenciaDiaCompleto
@@ -1788,6 +1908,9 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                           ? "Día de descanso · con citas"
                           : `${horarioEfectivo.horaInicio} - ${horarioEfectivo.horaFin}`
                       const nombreEmpleada = `${empleado.nombre} ${empleado.apellido}`.trim()
+                      const notaDescansoAuto = excepcionHoy && !excepcionHoy.trabaja
+                        ? excepcionHoy.nota
+                        : null
 
                     return (
                       <div
@@ -1890,6 +2013,27 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                   <Building2 className="mr-2 h-4 w-4" />
                                   Cambiar sucursal para este día
                                 </DropdownMenuItem>
+                                {usarHorarioSemanalVista && tieneExcepcionTrabaja && (
+                                  <DropdownMenuItem
+                                    onSelect={() => {
+                                      void (async () => {
+                                        const res = await eliminarExcepcionHorario(
+                                          empleado.id,
+                                          fechaDatosAgenda,
+                                        )
+                                        if (!res.success) {
+                                          toast.error(res.error || "No se pudo quitar la excepción")
+                                          return
+                                        }
+                                        toast.success("Excepción quitada")
+                                        setEmpleadosAgendaTick((t) => t + 1)
+                                      })()
+                                    }}
+                                  >
+                                    <X className="mr-2 h-4 w-4" />
+                                    Quitar excepción
+                                  </DropdownMenuItem>
+                                )}
                               </DropdownMenuContent>
                             </DropdownMenu>
                           ) : (
@@ -2021,10 +2165,10 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                             style={{ minHeight: `${AGENDA_TIMELINE_H}px` }}
                           >
                             {(() => {
-                              const bloqueDescanso = bloquesAgenda.find(
-                                (x) => x.empleadoId === empleado.id && esDescansoDiaCompleto(x),
-                              )
-                              const notaDescanso = normalizeBloqueNota(bloqueDescanso?.nota)
+                              const bloqueDescanso = bloqueDescansoHoy
+                              const notaDescanso = bloqueDescanso
+                                ? normalizeBloqueNota(bloqueDescanso.nota)
+                                : notaDescansoAuto
                               return (
                             <div className="relative mx-1.5 flex h-24 items-center justify-center rounded-lg border border-slate-200 bg-slate-50/80 dark:border-slate-700 dark:bg-slate-800/50">
                               <DropdownMenu>
@@ -2039,31 +2183,55 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                   </button>
                                 </DropdownMenuTrigger>
                                 <DropdownMenuContent align="end" className="z-[200]">
-                                  <DropdownMenuItem
-                                    onSelect={() => {
-                                      if (bloqueDescanso) setBloqueEditando(bloqueDescanso)
-                                    }}
-                                  >
-                                    <Edit className="h-4 w-4 mr-2" />
-                                    Editar
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    onSelect={() => {
-                                      if (bloqueDescanso) setBloqueNotaEditando(bloqueDescanso)
-                                    }}
-                                  >
-                                    <FileText className="h-4 w-4 mr-2" />
-                                    Editar nota
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    className="text-destructive focus:text-destructive"
-                                    onSelect={() => {
-                                      if (bloqueDescanso) handleEliminarBloque(bloqueDescanso.id)
-                                    }}
-                                  >
-                                    <X className="h-4 w-4 mr-2" />
-                                    Eliminar
-                                  </DropdownMenuItem>
+                                  {bloqueDescanso ? (
+                                    <>
+                                      <DropdownMenuItem
+                                        onSelect={() => setBloqueEditando(bloqueDescanso)}
+                                      >
+                                        <Edit className="h-4 w-4 mr-2" />
+                                        Editar
+                                      </DropdownMenuItem>
+                                      <DropdownMenuItem
+                                        onSelect={() => setBloqueNotaEditando(bloqueDescanso)}
+                                      >
+                                        <FileText className="h-4 w-4 mr-2" />
+                                        Editar nota
+                                      </DropdownMenuItem>
+                                      <DropdownMenuItem
+                                        className="text-destructive focus:text-destructive"
+                                        onSelect={() => handleEliminarBloque(bloqueDescanso.id)}
+                                      >
+                                        <X className="h-4 w-4 mr-2" />
+                                        Eliminar
+                                      </DropdownMenuItem>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <DropdownMenuItem
+                                        onSelect={() => {
+                                          setSiTrabajaHoyEmpleado(empleado)
+                                          setSiTrabajaHoraInicio(
+                                            (empleado.horarioInicio || "09:00").substring(0, 5),
+                                          )
+                                          setSiTrabajaHoraFin(
+                                            (empleado.horarioFin || "18:00").substring(0, 5),
+                                          )
+                                        }}
+                                      >
+                                        <CheckCircle className="h-4 w-4 mr-2" />
+                                        Sí trabaja hoy
+                                      </DropdownMenuItem>
+                                      <DropdownMenuItem
+                                        onSelect={() => {
+                                          setNotaExcepcionEmpleado(empleado)
+                                          setNotaExcepcionTexto(notaDescansoAuto || "")
+                                        }}
+                                      >
+                                        <FileText className="h-4 w-4 mr-2" />
+                                        Editar nota
+                                      </DropdownMenuItem>
+                                    </>
+                                  )}
                                 </DropdownMenuContent>
                               </DropdownMenu>
                               <div className="text-center px-2 min-w-0">
@@ -3158,6 +3326,158 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <Dialog
+        open={!!siTrabajaHoyEmpleado}
+        onOpenChange={(open) => {
+          if (!open) setSiTrabajaHoyEmpleado(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Sí trabaja hoy</DialogTitle>
+            <DialogDescription>
+              {siTrabajaHoyEmpleado
+                ? `Define el horario de ${siTrabajaHoyEmpleado.nombre} ${siTrabajaHoyEmpleado.apellido} para este día.`
+                : ""}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid grid-cols-2 gap-3 py-2">
+            <div className="space-y-2">
+              <Label htmlFor="si-trabaja-inicio">Hora inicio</Label>
+              <Input
+                id="si-trabaja-inicio"
+                type="time"
+                value={siTrabajaHoraInicio}
+                onChange={(e) => setSiTrabajaHoraInicio(e.target.value)}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="si-trabaja-fin">Hora fin</Label>
+              <Input
+                id="si-trabaja-fin"
+                type="time"
+                value={siTrabajaHoraFin}
+                onChange={(e) => setSiTrabajaHoraFin(e.target.value)}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setSiTrabajaHoyEmpleado(null)}>
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              disabled={guardandoSiTrabaja || !siTrabajaHoyEmpleado}
+              onClick={() => {
+                if (!siTrabajaHoyEmpleado) return
+                if (!siTrabajaHoraInicio || !siTrabajaHoraFin || siTrabajaHoraFin <= siTrabajaHoraInicio) {
+                  toast.error("Revisa hora inicio y fin")
+                  return
+                }
+                void (async () => {
+                  setGuardandoSiTrabaja(true)
+                  try {
+                    const res = await upsertExcepcionHorario({
+                      empleadoId: siTrabajaHoyEmpleado.id,
+                      fecha: fechaDatosAgenda,
+                      trabaja: true,
+                      horaInicio: siTrabajaHoraInicio,
+                      horaFin: siTrabajaHoraFin,
+                      nota: excepcionesPorEmpleado[siTrabajaHoyEmpleado.id]?.nota ?? null,
+                    })
+                    if (!res.success) {
+                      toast.error(res.error || "No se pudo guardar")
+                      return
+                    }
+                    toast.success("Excepción guardada")
+                    setSiTrabajaHoyEmpleado(null)
+                    setEmpleadosAgendaTick((t) => t + 1)
+                  } finally {
+                    setGuardandoSiTrabaja(false)
+                  }
+                })()
+              }}
+            >
+              {guardandoSiTrabaja ? (
+                <>
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Guardando...
+                </>
+              ) : (
+                "Guardar"
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={!!notaExcepcionEmpleado}
+        onOpenChange={(open) => {
+          if (!open) setNotaExcepcionEmpleado(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Editar nota</DialogTitle>
+            <DialogDescription>
+              Nota del día de descanso
+              {notaExcepcionEmpleado
+                ? ` de ${notaExcepcionEmpleado.nombre} ${notaExcepcionEmpleado.apellido}`
+                : ""}
+              .
+            </DialogDescription>
+          </DialogHeader>
+          <Textarea
+            value={notaExcepcionTexto}
+            onChange={(e) => setNotaExcepcionTexto(e.target.value.slice(0, 200))}
+            placeholder="Nota opcional"
+            rows={3}
+          />
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setNotaExcepcionEmpleado(null)}>
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              disabled={guardandoNotaExcepcion || !notaExcepcionEmpleado}
+              onClick={() => {
+                if (!notaExcepcionEmpleado) return
+                void (async () => {
+                  setGuardandoNotaExcepcion(true)
+                  try {
+                    const res = await upsertExcepcionHorario({
+                      empleadoId: notaExcepcionEmpleado.id,
+                      fecha: fechaDatosAgenda,
+                      trabaja: false,
+                      nota: notaExcepcionTexto,
+                    })
+                    if (!res.success) {
+                      toast.error(res.error || "No se pudo guardar la nota")
+                      return
+                    }
+                    toast.success("Nota guardada")
+                    setNotaExcepcionEmpleado(null)
+                    setEmpleadosAgendaTick((t) => t + 1)
+                  } finally {
+                    setGuardandoNotaExcepcion(false)
+                  }
+                })()
+              }}
+            >
+              {guardandoNotaExcepcion ? (
+                <>
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Guardando...
+                </>
+              ) : (
+                "Guardar"
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <NuevaCitaDialog
         open={dialogOpen}
