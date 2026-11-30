@@ -667,6 +667,13 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
   /** Fecha/sucursal a la que pertenecen los datos ya pintados (solo se actualiza en el commit atómico). */
   const [agendaDatosKey, setAgendaDatosKey] = useState<{ fecha: string; sucursalId: string } | null>(null)
   const [siTrabajaHoyEmpleado, setSiTrabajaHoyEmpleado] = useState<Empleado | null>(null)
+  /** Bloque manual de descanso día completo a borrar al confirmar horas (caso semanal=descanso). */
+  const [siTrabajaHoyBloqueAEliminarId, setSiTrabajaHoyBloqueAEliminarId] = useState<string | null>(null)
+  /** Confirmación previa al quitar un bloque manual vía "Sí trabaja hoy". */
+  const [siTrabajaHoyConfirm, setSiTrabajaHoyConfirm] = useState<{
+    empleado: Empleado
+    bloque: BloqueAgenda
+  } | null>(null)
   const [siTrabajaHoraInicio, setSiTrabajaHoraInicio] = useState("09:00")
   const [siTrabajaHoraFin, setSiTrabajaHoraFin] = useState("18:00")
   const [guardandoSiTrabaja, setGuardandoSiTrabaja] = useState(false)
@@ -1477,6 +1484,61 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
     setBloqueNotaEditando((cur) => (cur?.id === id ? null : cur))
   }, [selectedDate, bloquesAgenda, selectedSucursal])
 
+  /**
+   * Persiste bloques en BD + localStorage sin tocar el estado pintado.
+   * El caller dispara empleadosAgendaTick para un commit atómico (sin parpadeo).
+   */
+  const guardarBloquesSinCommitLocal = useCallback(
+    async (fecha: string, bloques: BloqueAgenda[]): Promise<boolean> => {
+      if (!selectedSucursal) return false
+      const result = await saveAgendaBloquesToDB(selectedSucursal, fecha, bloques as AgendaBloque[])
+      if (!result.ok) {
+        toast.error(result.error || "No se pudieron guardar los bloques en el servidor.")
+        return false
+      }
+      try {
+        if (typeof window !== "undefined") {
+          window.localStorage.setItem(`bloques_agenda_${fecha}`, JSON.stringify(bloques))
+        }
+      } catch {
+        /* respaldo local opcional */
+      }
+      return true
+    },
+    [selectedSucursal],
+  )
+
+  /** Tras confirmar AlertDialog de "Sí trabaja hoy" en tarjeta con bloque manual. */
+  const ejecutarSiTrabajaHoyDesdeBloqueManual = useCallback(
+    async (empleado: Empleado, bloque: BloqueAgenda) => {
+      if (!selectedDate || !usarHorarioSemanalVista) return
+      const horario = getHorarioEfectivoEmpleado(empleado)
+      const siguiente = bloquesAgenda.filter((b) => b.id !== bloque.id)
+
+      if (horario.trabaja) {
+        // Semanal/base (efectivo) ya dice que trabaja → solo quitar el bloque manual.
+        const ok = await guardarBloquesSinCommitLocal(selectedDate, siguiente)
+        if (!ok) return
+        toast.success("Día de descanso quitado")
+        setEmpleadosAgendaTick((t) => t + 1)
+        return
+      }
+
+      // Semanal dice descanso → pedir horas y luego borrar bloque + upsert excepción.
+      setSiTrabajaHoyBloqueAEliminarId(bloque.id)
+      setSiTrabajaHoraInicio((empleado.horarioInicio || "09:00").substring(0, 5))
+      setSiTrabajaHoraFin((empleado.horarioFin || "18:00").substring(0, 5))
+      setSiTrabajaHoyEmpleado(empleado)
+    },
+    [
+      selectedDate,
+      usarHorarioSemanalVista,
+      getHorarioEfectivoEmpleado,
+      bloquesAgenda,
+      guardarBloquesSinCommitLocal,
+    ],
+  )
+
   const handleGuardarBloqueEditado = async (actualizado: BloqueAgenda) => {
     // map conserva el resto de bloques (y sus notas) intactos
     const next = bloquesAgenda.map((b) => (b.id === actualizado.id ? actualizado : b))
@@ -2185,6 +2247,19 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                 <DropdownMenuContent align="end" className="z-[200]">
                                   {bloqueDescanso ? (
                                     <>
+                                      {usarHorarioSemanalVista && (
+                                        <DropdownMenuItem
+                                          onSelect={() =>
+                                            setSiTrabajaHoyConfirm({
+                                              empleado,
+                                              bloque: bloqueDescanso,
+                                            })
+                                          }
+                                        >
+                                          <CheckCircle className="h-4 w-4 mr-2" />
+                                          Sí trabaja hoy
+                                        </DropdownMenuItem>
+                                      )}
                                       <DropdownMenuItem
                                         onSelect={() => setBloqueEditando(bloqueDescanso)}
                                       >
@@ -2209,6 +2284,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                     <>
                                       <DropdownMenuItem
                                         onSelect={() => {
+                                          setSiTrabajaHoyBloqueAEliminarId(null)
                                           setSiTrabajaHoyEmpleado(empleado)
                                           setSiTrabajaHoraInicio(
                                             (empleado.horarioInicio || "09:00").substring(0, 5),
@@ -3327,10 +3403,42 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
         </AlertDialogContent>
       </AlertDialog>
 
+      <AlertDialog
+        open={!!siTrabajaHoyConfirm}
+        onOpenChange={(open) => {
+          if (!open) setSiTrabajaHoyConfirm(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Sí trabaja hoy</AlertDialogTitle>
+            <AlertDialogDescription>
+              Esto quita el día de descanso marcado y la empleada vuelve a la agenda. ¿Continuar?
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancelar</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (!siTrabajaHoyConfirm) return
+                const { empleado, bloque } = siTrabajaHoyConfirm
+                setSiTrabajaHoyConfirm(null)
+                void ejecutarSiTrabajaHoyDesdeBloqueManual(empleado, bloque)
+              }}
+            >
+              Continuar
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <Dialog
         open={!!siTrabajaHoyEmpleado}
         onOpenChange={(open) => {
-          if (!open) setSiTrabajaHoyEmpleado(null)
+          if (!open) {
+            setSiTrabajaHoyEmpleado(null)
+            setSiTrabajaHoyBloqueAEliminarId(null)
+          }
         }}
       >
         <DialogContent className="sm:max-w-md">
@@ -3363,7 +3471,14 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
             </div>
           </div>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setSiTrabajaHoyEmpleado(null)}>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setSiTrabajaHoyEmpleado(null)
+                setSiTrabajaHoyBloqueAEliminarId(null)
+              }}
+            >
               Cancelar
             </Button>
             <Button
@@ -3378,6 +3493,14 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                 void (async () => {
                   setGuardandoSiTrabaja(true)
                   try {
+                    const bloqueId = siTrabajaHoyBloqueAEliminarId
+                    // Primero persistir borrado del bloque (si aplica) sin pintar,
+                    // luego upsert de excepción; un solo tick recarga todo.
+                    if (bloqueId && selectedDate) {
+                      const siguiente = bloquesAgenda.filter((b) => b.id !== bloqueId)
+                      const okBloques = await guardarBloquesSinCommitLocal(selectedDate, siguiente)
+                      if (!okBloques) return
+                    }
                     const res = await upsertExcepcionHorario({
                       empleadoId: siTrabajaHoyEmpleado.id,
                       fecha: fechaDatosAgenda,
@@ -3390,8 +3513,11 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                       toast.error(res.error || "No se pudo guardar")
                       return
                     }
-                    toast.success("Excepción guardada")
+                    toast.success(
+                      bloqueId ? "Día de descanso quitado y excepción guardada" : "Excepción guardada",
+                    )
                     setSiTrabajaHoyEmpleado(null)
+                    setSiTrabajaHoyBloqueAEliminarId(null)
                     setEmpleadosAgendaTick((t) => t + 1)
                   } finally {
                     setGuardandoSiTrabaja(false)
