@@ -6,6 +6,12 @@ import { getSucursalesActivasFromDB } from './sucursales'
 import { getEmpleadosFromDB } from './empleados'
 import { getClientesStats } from './clientes'
 import { getServiciosPopularesRpc } from './reportes-aggregados'
+import {
+  diaSemanaFromFecha,
+  getHorariosSemanalesByEmpleadoIds,
+  normalizarHoraHHMM,
+  type HorarioSemanalDia,
+} from './empleado-horario-semanal'
 
 type CitaRow = Database['public']['Tables']['citas']['Row']
 
@@ -53,6 +59,48 @@ function contarDiasLaboralesEmpleado(
     cur.setDate(cur.getDate() + 1)
   }
   return Math.max(dias, 1)
+}
+
+/** Horas disponibles sumando cada día del período según horario semanal (o fallback base). */
+function contarHorasDisponiblesSemanal(
+  desde: string,
+  hasta: string,
+  filasPorDia: Map<number, HorarioSemanalDia> | undefined,
+  horarioBase: { horaInicio: string; horaFin: string },
+  diasTrabajoFallback: number[],
+): number {
+  const baseIni = normalizarHoraHHMM(horarioBase.horaInicio) || '09:00'
+  const baseFin = normalizarHoraHHMM(horarioBase.horaFin) || '18:00'
+  const [bhIni, bmIni] = baseIni.split(':').map(Number)
+  const [bhFin, bmFin] = baseFin.split(':').map(Number)
+  const horasBase = Math.max(0, (bhFin * 60 + bmFin - bhIni * 60 - bmIni) / 60)
+  const diasFb =
+    !diasTrabajoFallback || diasTrabajoFallback.length === 0
+      ? [1, 2, 3, 4, 5, 6]
+      : diasTrabajoFallback
+
+  const ini = new Date(desde + 'T12:00:00')
+  const fin = new Date(hasta + 'T12:00:00')
+  let horas = 0
+  const cur = new Date(ini)
+  while (cur <= fin) {
+    const fecha = localFmt(cur)
+    const dia = diaSemanaFromFecha(fecha)
+    const fila = filasPorDia?.get(dia)
+    if (fila) {
+      if (fila.trabaja) {
+        const hi = normalizarHoraHHMM(fila.horaInicio) || baseIni
+        const hf = normalizarHoraHHMM(fila.horaFin) || baseFin
+        const [hIni, mIni] = hi.split(':').map(Number)
+        const [hFin, mFin] = hf.split(':').map(Number)
+        horas += Math.max(0, (hFin * 60 + mFin - hIni * 60 - mIni) / 60)
+      }
+    } else if (diasFb.includes(dia)) {
+      horas += horasBase
+    }
+    cur.setDate(cur.getDate() + 1)
+  }
+  return Math.max(horas, 1)
 }
 
 /**
@@ -651,6 +699,14 @@ export async function getTopEmpleadosFromDB(
     const desde = fechaDesde ?? `${mesActual}-01`
     const hasta = fechaHasta ?? hoy.toISOString().split('T')[0]
 
+    const sucursales = await getSucursalesActivasFromDB()
+    const algunHorarioSemanal = empleados.some(
+      (e) => sucursales.find((s) => s.id === e.sucursalId)?.usarHorarioSemanal,
+    )
+    const horariosSemanales = algunHorarioSemanal
+      ? await getHorariosSemanalesByEmpleadoIds(empleados.map((e) => e.id))
+      : new Map<string, Map<number, HorarioSemanalDia>>()
+
     const productividad = await Promise.all(
       empleados.map(async (empleado) => {
         const { data: citasMes, count: citasCount } = await supabase
@@ -665,13 +721,24 @@ export async function getTopEmpleadosFromDB(
         const citas = citasCount ?? citasMes?.length ?? 0
         const serviciosCompletados = citas
         const promedioTicket = citas > 0 ? Math.round(ingresos / citas) : 0
-        
-        const diasLaborales = contarDiasLaboralesEmpleado(desde, hasta, empleado.diasTrabajo)
 
-        const [hIni, mIni] = (empleado.horarioInicio || '09:00').split(':').map(Number)
-        const [hFin, mFin] = (empleado.horarioFin || '18:00').split(':').map(Number)
-        const horasPorDia = Math.max(1, (hFin * 60 + mFin - hIni * 60 - mIni) / 60)
-        const horasDisponibles = diasLaborales * horasPorDia
+        const sucursal = sucursales.find(s => s.id === empleado.sucursalId)
+        let horasDisponibles: number
+        if (sucursal?.usarHorarioSemanal) {
+          horasDisponibles = contarHorasDisponiblesSemanal(
+            desde,
+            hasta,
+            horariosSemanales.get(empleado.id),
+            { horaInicio: empleado.horarioInicio, horaFin: empleado.horarioFin },
+            empleado.diasTrabajo,
+          )
+        } else {
+          const diasLaborales = contarDiasLaboralesEmpleado(desde, hasta, empleado.diasTrabajo)
+          const [hIni, mIni] = (empleado.horarioInicio || '09:00').split(':').map(Number)
+          const [hFin, mFin] = (empleado.horarioFin || '18:00').split(':').map(Number)
+          const horasPorDia = Math.max(1, (hFin * 60 + mFin - hIni * 60 - mIni) / 60)
+          horasDisponibles = diasLaborales * horasPorDia
+        }
 
         const horasOcupadas = citasMes?.reduce(
           (sum, c: Pick<CitaRow, 'duracion'>) => sum + (Number(c.duracion || 0) / 60),
@@ -688,10 +755,6 @@ export async function getTopEmpleadosFromDB(
         
         // Rating simulado (puede ser reemplazado por datos reales si existe tabla de ratings)
         const rating = 4.5
-        
-        // Obtener sucursal
-        const sucursales = await getSucursalesActivasFromDB()
-        const sucursal = sucursales.find(s => s.id === empleado.sucursalId)
         
         return {
           empleadoId: empleado.id,

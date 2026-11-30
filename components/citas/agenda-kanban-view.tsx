@@ -29,10 +29,29 @@ import {
   type AsignacionSucursalDiaInfo,
 } from "@/lib/data/empleado-sucursal-dia"
 import {
+  citaFueraDeHorario,
+  diaSemanaFromFecha,
+  getHorariosSemanalesByEmpleadoIds,
+  resolverHorarioEfectivo,
+  slotEnHorarioEfectivo,
+  type HorarioEfectivo,
+  type HorarioSemanalDia,
+} from "@/lib/data/empleado-horario-semanal"
+import {
   getSucursalesActivasFromDB,
   filterSucursalesActivas,
   type Sucursal,
 } from "@/lib/data/sucursales"
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog"
@@ -630,6 +649,20 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
   })
   /** Overrides empleado_id → { sucursal_id, horario } para selectedDate (solo lectura UI). */
   const [asignacionesPorEmpleado, setAsignacionesPorEmpleado] = useState<Record<string, AsignacionSucursalDiaInfo>>({})
+  /** empleado_id → Map dia_semana → fila semanal */
+  const [horariosSemanalesPorEmpleado, setHorariosSemanalesPorEmpleado] = useState<
+    Map<string, Map<number, HorarioSemanalDia>>
+  >(() => new Map())
+  /** Fecha/sucursal a la que pertenecen los datos ya pintados (solo se actualiza en el commit atómico). */
+  const [agendaDatosKey, setAgendaDatosKey] = useState<{ fecha: string; sucursalId: string } | null>(null)
+  const [fueraHorarioPending, setFueraHorarioPending] = useState<{
+    time: string
+    empleadoId: string
+    nombre: string
+    horaInicio: string
+    horaFin: string
+    esDescanso: boolean
+  } | null>(null)
   const [empleadosAgendaTick, setEmpleadosAgendaTick] = useState(0)
   const [cambiarSucursalEmpleado, setCambiarSucursalEmpleado] = useState<Empleado | null>(null)
   const [cambiarSucursalDestinoId, setCambiarSucursalDestinoId] = useState("")
@@ -697,71 +730,138 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
     }
   }, [currentUser, isAdmin, multiBranch, userSucursalIds.join(',')])
 
-  useEffect(() => {
-    async function loadEmpleados() {
-      if (!debouncedSucursal || !debouncedDate) {
-        setEmpleadosSucursal([])
-        setAsignacionesPorEmpleado({})
-        return
-      }
-      try {
-        const [emps, ovMap] = await Promise.all([
-          getEmpleadosParaAgendaPorSucursalYDia(debouncedSucursal, debouncedDate),
-          getAsignacionesPorFecha(debouncedDate),
-        ])
-        setEmpleadosSucursal(emps)
-        setAsignacionesPorEmpleado(Object.fromEntries(ovMap))
-      } catch {
-        setEmpleadosSucursal([])
-        setAsignacionesPorEmpleado({})
-      }
-    }
-    void loadEmpleados()
-  }, [debouncedSucursal, debouncedDate, empleadosAgendaTick])
+  const usarHorarioSemanalVista = useMemo(
+    () => sucursales.find((s) => s.id === selectedSucursal)?.usarHorarioSemanal === true,
+    [sucursales, selectedSucursal],
+  )
+
+  // Fecha de los datos pintados (no selectedDate/debouncedDate en tránsito).
+  const fechaDatosAgenda = agendaDatosKey?.fecha || debouncedDate
+
+  const getHorarioEfectivoEmpleado = useCallback(
+    (empleado: Empleado): HorarioEfectivo => {
+      const dia = diaSemanaFromFecha(fechaDatosAgenda)
+      const fila = horariosSemanalesPorEmpleado.get(empleado.id)?.get(dia)
+      return resolverHorarioEfectivo({
+        usarHorarioSemanal: usarHorarioSemanalVista,
+        horarioBase: { horaInicio: empleado.horarioInicio, horaFin: empleado.horarioFin },
+        filaSemanal: fila,
+        asignacionDia: asignacionesPorEmpleado[empleado.id] ?? null,
+      })
+    },
+    [fechaDatosAgenda, horariosSemanalesPorEmpleado, usarHorarioSemanalVista, asignacionesPorEmpleado],
+  )
 
   useEffect(() => {
     if (!cambiarSucursalEmpleado || !selectedSucursal) return
     setCambiarSucursalDestinoId(selectedSucursal)
   }, [cambiarSucursalEmpleado, selectedSucursal])
 
-  const enrichAusenciasList = useCallback(
-    (data: Ausencia[]) =>
-      data.map((a) => {
-        const emp = empleadosSucursal.find((e) => e.id === a.empleadoId)
-        return {
-          ...a,
-          empleadoNombre: emp ? `${emp.nombre} ${emp.apellido}` : (a.empleadoNombre ?? ""),
-        }
-      }),
-    [empleadosSucursal],
-  )
-
+  // Carga atómica del día: empleadas + horarios + citas + bloques + ausencias/pagos.
+  // Evita parpadeos por commits parciales y por re-disparos al llegar empleadosSucursal.
   useEffect(() => {
-    async function loadCitas() {
-      if (debouncedSucursal && debouncedDate) {
-        setIsLoadingCitas(true)
-        try {
-          const [citasData, ausenciasData, pagosData, gastosData] = await Promise.all([
+    let cancelled = false
+    async function loadAgendaDia() {
+      if (!debouncedSucursal || !debouncedDate) {
+        if (!cancelled) {
+          setEmpleadosSucursal([])
+          setAsignacionesPorEmpleado({})
+          setHorariosSemanalesPorEmpleado(new Map())
+          setCitas([])
+          setAusencias([])
+          setPagosDelDia([])
+          setGastosDelDia([])
+          setBloquesAgenda([])
+          setAgendaDatosKey(null)
+        }
+        return
+      }
+
+      // Solo spinner en la primera carga; al cambiar de día se mantiene la vista anterior
+      // hasta el commit único (evita grid → spinner → grid).
+      const primeraCarga = empleadosSucursal.length === 0 && citas.length === 0
+      if (primeraCarga) setIsLoadingCitas(true)
+
+      try {
+        const [emps, ovMap, citasData, ausenciasData, pagosData, gastosData, bloquesList] =
+          await Promise.all([
+            getEmpleadosParaAgendaPorSucursalYDia(debouncedSucursal, debouncedDate),
+            getAsignacionesPorFecha(debouncedDate),
             getCitasByDateAndSucursalFromDB(debouncedDate, debouncedSucursal),
             getAusenciasFromDB({ fechaDesde: debouncedDate, fechaHasta: debouncedDate }),
             getPagosFromDB(debouncedSucursal, debouncedDate),
             getGastosFromDB(debouncedDate, debouncedSucursal),
+            getAgendaBloquesFromDB(debouncedSucursal, debouncedDate),
           ])
-          const pagosSinGcOnline = await excluirVentasSaldoGcOnlineDePagos(pagosData)
-          setCitas(citasData)
-          setAusencias(enrichAusenciasList(ausenciasData))
-          setPagosDelDia(pagosSinGcOnline)
-          setGastosDelDia(gastosData)
-        } catch (error) {
-          console.error('Error cargando citas:', error)
-          toast.error('Error al cargar las citas')
-        } finally {
-          setIsLoadingCitas(false)
+        if (cancelled) return
+
+        let bloquesFinal = bloquesList as BloqueAgenda[]
+        if (bloquesFinal.length === 0 && typeof window !== "undefined") {
+          try {
+            const stored = window.localStorage.getItem(`bloques_agenda_${debouncedDate}`)
+            if (stored) {
+              const parsed = JSON.parse(stored) as BloqueAgenda[]
+              if (Array.isArray(parsed) && parsed.length > 0) {
+                bloquesFinal = parsed
+                const mig = await saveAgendaBloquesToDB(
+                  debouncedSucursal,
+                  debouncedDate,
+                  parsed as AgendaBloque[],
+                )
+                if (!mig.ok) console.warn("Migración agenda_bloques localStorage→BD:", mig.error)
+              }
+            }
+          } catch {
+            /* migración desde localStorage ignorada si está corrupta */
+          }
         }
+        if (cancelled) return
+
+        const horarios = await getHorariosSemanalesByEmpleadoIds(emps.map((e) => e.id))
+        if (cancelled) return
+        const pagosSinGcOnline = await excluirVentasSaldoGcOnlineDePagos(pagosData)
+        if (cancelled) return
+
+        const ausenciasEnriquecidas = ausenciasData.map((a) => {
+          const emp = emps.find((e) => e.id === a.empleadoId)
+          return {
+            ...a,
+            empleadoNombre: emp ? `${emp.nombre} ${emp.apellido}` : (a.empleadoNombre ?? ""),
+          }
+        })
+
+        setEmpleadosSucursal(emps)
+        setAsignacionesPorEmpleado(Object.fromEntries(ovMap))
+        setHorariosSemanalesPorEmpleado(horarios)
+        setCitas(citasData)
+        setAusencias(ausenciasEnriquecidas)
+        setPagosDelDia(pagosSinGcOnline)
+        setGastosDelDia(gastosData)
+        setBloquesAgenda(bloquesFinal)
+        setAgendaDatosKey({ fecha: debouncedDate, sucursalId: debouncedSucursal })
+      } catch (error) {
+        if (cancelled) return
+        console.error("Error cargando agenda del día:", error)
+        toast.error("Error al cargar las citas")
+        setEmpleadosSucursal([])
+        setAsignacionesPorEmpleado({})
+        setHorariosSemanalesPorEmpleado(new Map())
+        setCitas([])
+        setAusencias([])
+        setPagosDelDia([])
+        setGastosDelDia([])
+        setBloquesAgenda([])
+        setAgendaDatosKey(null)
+      } finally {
+        if (!cancelled) setIsLoadingCitas(false)
       }
     }
-    loadCitas()
-  }, [debouncedSucursal, debouncedDate, refreshCitasKey, enrichAusenciasList])
+    void loadAgendaDia()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- no re-disparar por empleados/citas actuales
+  }, [debouncedSucursal, debouncedDate, empleadosAgendaTick, refreshCitasKey])
 
   useEffect(() => {
     if (!ausenciaEditando) return
@@ -830,56 +930,26 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
   }
 
   const empleadosDeVacacionesHoy = useMemo(() => {
-    return empleadosSucursal.filter((emp) => isEmpleadoDeVacaciones(emp.id, selectedDate))
-  }, [empleadosSucursal, selectedDate, vacaciones])
+    return empleadosSucursal.filter((emp) => isEmpleadoDeVacaciones(emp.id, fechaDatosAgenda))
+  }, [empleadosSucursal, fechaDatosAgenda, vacaciones])
 
   const empleadosEnDescansoHoy = useMemo(() => {
     return empleadosSucursal.filter(
       (emp) =>
-        !isEmpleadoDeVacaciones(emp.id, selectedDate) &&
+        !isEmpleadoDeVacaciones(emp.id, fechaDatosAgenda) &&
         bloquesAgenda.some((b) => b.empleadoId === emp.id && esDescansoDiaCompleto(b))
     )
-  }, [empleadosSucursal, selectedDate, vacaciones, bloquesAgenda])
+  }, [empleadosSucursal, fechaDatosAgenda, vacaciones, bloquesAgenda])
 
   const empleadosDisponibles = useMemo(() => {
     return empleadosSucursal.filter(
       (emp) =>
-        !isEmpleadoDeVacaciones(emp.id, selectedDate) &&
+        !isEmpleadoDeVacaciones(emp.id, fechaDatosAgenda) &&
         !bloquesAgenda.some((b) => b.empleadoId === emp.id && esDescansoDiaCompleto(b))
     )
-  }, [empleadosSucursal, selectedDate, vacaciones, bloquesAgenda])
+  }, [empleadosSucursal, fechaDatosAgenda, vacaciones, bloquesAgenda])
 
-  useEffect(() => {
-    let cancelled = false
-    async function loadBloques() {
-      if (!debouncedSucursal || !debouncedDate) {
-        setBloquesAgenda([])
-        return
-      }
-      let list = await getAgendaBloquesFromDB(debouncedSucursal, debouncedDate)
-      if (!cancelled && list.length === 0 && typeof window !== "undefined") {
-        try {
-          const stored = window.localStorage.getItem(`bloques_agenda_${debouncedDate}`)
-          if (stored) {
-            const parsed = JSON.parse(stored) as BloqueAgenda[]
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              list = parsed
-              const mig = await saveAgendaBloquesToDB(debouncedSucursal, debouncedDate, parsed as AgendaBloque[])
-              if (!mig.ok) console.warn("Migración agenda_bloques localStorage→BD:", mig.error)
-            }
-          }
-        } catch {
-          /* migración desde localStorage ignorada si está corrupta */
-        }
-      }
-      if (!cancelled) setBloquesAgenda(list as BloqueAgenda[])
-    }
-    void loadBloques()
-    return () => {
-      cancelled = true
-    }
-  }, [debouncedDate, debouncedSucursal])
-
+  // Solo realtime: la carga inicial de bloques va en loadAgendaDia (commit atómico).
   useEffect(() => {
     if (!debouncedSucursal || !debouncedDate) return
 
@@ -897,10 +967,14 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
     }
   }, [debouncedSucursal, debouncedDate])
 
-  const citasFiltradas = useMemo(
-    () => citas.filter((c) => c.fecha === selectedDate && c.sucursalId === selectedSucursal),
-    [citas, selectedDate, selectedSucursal],
-  )
+  // Filtra por la fecha/sucursal del último commit — no por debouncedDate en tránsito
+  // (si no, al avanzar el debounce las citas quedan en 0 hasta que llega el fetch).
+  const citasFiltradas = useMemo(() => {
+    if (!agendaDatosKey) return []
+    return citas.filter(
+      (c) => c.fecha === agendaDatosKey.fecha && c.sucursalId === agendaDatosKey.sucursalId,
+    )
+  }, [citas, agendaDatosKey])
 
   const citasCanceladasDia = useMemo(
     () =>
@@ -1092,12 +1166,44 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
     }
   }, [draggedCita])
 
-  const handleSlotClick = useCallback((time: string, empleadoId: string, isInRange: boolean) => {
-    if (!isInRange) return
-    if (isEmpleadoDeVacaciones(empleadoId, selectedDate)) return
+  const openNuevaCitaSlot = useCallback((time: string, empleadoId: string) => {
     setSelectedSlot({ time, empleadoId })
     setDialogOpen(true)
-  }, [selectedDate, vacaciones])
+  }, [])
+
+  const handleSlotClick = useCallback(
+    (
+      time: string,
+      empleadoId: string,
+      isInRange: boolean,
+      horarioEfectivo?: HorarioEfectivo,
+      empleadoNombre?: string,
+    ) => {
+      if (isEmpleadoDeVacaciones(empleadoId, selectedDate)) return
+
+      // Flag apagado: fuera de rango sigue bloqueado (comportamiento actual).
+      if (!usarHorarioSemanalVista) {
+        if (!isInRange) return
+        openNuevaCitaSlot(time, empleadoId)
+        return
+      }
+
+      // Flag encendido: fuera de horario avisa pero no bloquea.
+      if (!isInRange && horarioEfectivo) {
+        setFueraHorarioPending({
+          time,
+          empleadoId,
+          nombre: empleadoNombre || "La empleada",
+          horaInicio: horarioEfectivo.horaInicio,
+          horaFin: horarioEfectivo.horaFin,
+          esDescanso: horarioEfectivo.esDescansoSemanal || !horarioEfectivo.trabaja,
+        })
+        return
+      }
+      openNuevaCitaSlot(time, empleadoId)
+    },
+    [selectedDate, vacaciones, usarHorarioSemanalVista, openNuevaCitaSlot],
+  )
 
   const handleCitaCreated = useCallback(async () => {
     if (selectedSucursal && selectedDate) {
@@ -1660,7 +1766,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                     {empleadosAgenda.map((empleado, empIdx) => {
                       const citasEmpleado = citasFiltradas.filter((c) => c.empleadoId === empleado.id)
                       const citasEmpleadoAgenda = citasEmpleado.filter(citaOcupaFranjaEnAgenda)
-                      const vacacionEmpleado = isEmpleadoDeVacaciones(empleado.id, selectedDate)
+                      const vacacionEmpleado = isEmpleadoDeVacaciones(empleado.id, fechaDatosAgenda)
                       const descansoHoy = bloquesAgenda.some((b) => b.empleadoId === empleado.id && esDescansoDiaCompleto(b))
                       const ausenciasEmp = getAusenciasEmpleadoHoy(empleado.id)
                       const ausenciaDiaCompleto = ausenciasEmp.find(a => !a.horaInicio && !a.horaFin)
@@ -1670,6 +1776,18 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                       const esCubriendo =
                         asignacionHoy != null &&
                         empleado.sucursalId !== selectedSucursal
+                      const horarioEfectivo = getHorarioEfectivoEmpleado(empleado)
+                      const esDescansoSemanalConCitas =
+                        usarHorarioSemanalVista &&
+                        horarioEfectivo.esDescansoSemanal &&
+                        !vacacionEmpleado &&
+                        !descansoHoy &&
+                        !ausenciaDiaCompleto
+                      const labelHorario =
+                        esDescansoSemanalConCitas
+                          ? "Día de descanso · con citas"
+                          : `${horarioEfectivo.horaInicio} - ${horarioEfectivo.horaFin}`
+                      const nombreEmpleada = `${empleado.nombre} ${empleado.apellido}`.trim()
 
                     return (
                       <div
@@ -1741,9 +1859,12 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                     ) : ausenciaDiaCompleto ? (
                                       <p className="text-[10px] text-red-600 font-medium leading-tight capitalize">{TIPO_AUSENCIA_LABELS[ausenciaDiaCompleto.tipo]} · {ausenciaDiaCompleto.estatus}</p>
                                     ) : (
-                                      <p className="text-[10px] text-muted-foreground leading-tight">
-                                        {empleado.horarioInicio} - {empleado.horarioFin}
-                                        {esCubriendo && (
+                                      <p className={cn(
+                                        "text-[10px] leading-tight",
+                                        esDescansoSemanalConCitas ? "text-orange-600 font-medium" : "text-muted-foreground",
+                                      )}>
+                                        {labelHorario}
+                                        {!esDescansoSemanalConCitas && esCubriendo && (
                                           <span className="text-blue-600 font-medium">
                                             {" "}
                                             · Cubriendo
@@ -1806,9 +1927,12 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                 ) : ausenciaDiaCompleto ? (
                                   <p className="text-[10px] text-red-600 font-medium leading-tight capitalize">{TIPO_AUSENCIA_LABELS[ausenciaDiaCompleto.tipo]} · {ausenciaDiaCompleto.estatus}</p>
                                 ) : (
-                                  <p className="text-[10px] text-muted-foreground leading-tight">
-                                    {empleado.horarioInicio} - {empleado.horarioFin}
-                                    {esCubriendo && (
+                                  <p className={cn(
+                                    "text-[10px] leading-tight",
+                                    esDescansoSemanalConCitas ? "text-orange-600 font-medium" : "text-muted-foreground",
+                                  )}>
+                                    {labelHorario}
+                                    {!esDescansoSemanalConCitas && esCubriendo && (
                                       <span className="text-blue-600 font-medium"> · Cubriendo</span>
                                     )}
                                   </p>
@@ -1967,8 +2091,9 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                               <div className="relative" style={{ height: `${totalH}px` }}>
                                 {/* Etiquetas de hora + fondos de slot */}
                                 {TIME_SLOTS.map((slot, idx) => {
-                                  const isInRange =
-                                    slot >= empleado.horarioInicio && slot < empleado.horarioFin
+                                  const isInRange = slotEnHorarioEfectivo(slot, horarioEfectivo)
+                                  const fueraHorarioRayado =
+                                    usarHorarioSemanalVista && !isInRange
                                   const bloqueVentana = bloquesAgenda.find(
                                     (b) =>
                                       b.empleadoId === empleado.id &&
@@ -2000,12 +2125,21 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                   })
                                   const bloqueado =
                                     isBloqueVentana || isAusenciaParcial || isBloqueadoPorAsignacion
+                                  const slotClickeable =
+                                    !bloqueado &&
+                                    !isOcupado &&
+                                    (isInRange || usarHorarioSemanalVista)
                                   return (
                                     <div
                                       key={slot}
                                       className={cn(
                                         "absolute flex gap-1 group",
-                                        !isInRange && "bg-muted/30",
+                                        !isInRange && !fueraHorarioRayado && "bg-muted/30",
+                                        fueraHorarioRayado &&
+                                          !isBloqueVentana &&
+                                          !isAusenciaParcial &&
+                                          !isBloqueadoPorAsignacion &&
+                                          "bg-muted/50 bg-[repeating-linear-gradient(-45deg,transparent,transparent_3px,rgba(0,0,0,0.07)_3px,rgba(0,0,0,0.07)_6px)] dark:bg-[repeating-linear-gradient(-45deg,transparent,transparent_3px,rgba(255,255,255,0.06)_3px,rgba(255,255,255,0.06)_6px)]",
                                         isVentanaComida && "bg-orange-50 dark:bg-orange-950/20",
                                         isVentanaDescanso && "bg-slate-100/80 dark:bg-slate-900/35",
                                         isAusenciaParcial && !isBloqueVentana && "bg-red-50 dark:bg-red-950/20",
@@ -2013,13 +2147,19 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                           !isBloqueVentana &&
                                           !isAusenciaParcial &&
                                           "bg-muted/50 bg-[repeating-linear-gradient(-45deg,transparent,transparent_3px,rgba(0,0,0,0.07)_3px,rgba(0,0,0,0.07)_6px)] dark:bg-[repeating-linear-gradient(-45deg,transparent,transparent_3px,rgba(255,255,255,0.06)_3px,rgba(255,255,255,0.06)_6px)]",
-                                        isInRange && !isOcupado && !bloqueado && "hover:bg-accent/40 cursor-pointer",
+                                        slotClickeable && "hover:bg-accent/40 cursor-pointer",
                                         (isOcupado || bloqueado) && "cursor-default",
                                       )}
                                       style={{ top: `${idx * SLOT_H}px`, height: `${SLOT_H - 2}px`, left: 0, right: 0 }}
                                       onClick={() => {
-                                        if (!bloqueado && isInRange && !isOcupado)
-                                          handleSlotClick(slot, empleado.id, true)
+                                        if (!slotClickeable) return
+                                        handleSlotClick(
+                                          slot,
+                                          empleado.id,
+                                          isInRange,
+                                          horarioEfectivo,
+                                          nombreEmpleada,
+                                        )
                                       }}
                                     >
                                       <div className="text-[10px] text-muted-foreground pt-1 w-12 flex-shrink-0 leading-tight select-none">
@@ -2054,7 +2194,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                             </span>
                                           </span>
                                         )}
-                                        {isInRange && !isOcupado && !bloqueado && (
+                                        {slotClickeable && (
                                           <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
                                             <Plus className="h-3 w-3 text-muted-foreground" />
                                           </div>
@@ -2269,6 +2409,9 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                   const initials = getInitials(cita.clienteNombre)
                                   // Modo compacto cuando la tarjeta es muy estrecha (solapamiento 3+)
                                   const isCompact = totalCols >= 3
+                                  const marcaFueraHorario =
+                                    usarHorarioSemanalVista &&
+                                    citaFueraDeHorario(cita.horaInicio, cita.horaFin, horarioEfectivo)
 
                                   return (
                                     <div
@@ -2429,6 +2572,15 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                         )} title={cita.servicioNombre}>
                                           {cita.servicioNombre}
                                         </p>
+
+                                        {marcaFueraHorario && (
+                                          <p
+                                            className="text-[9px] text-orange-600 dark:text-orange-400 leading-tight truncate shrink-0"
+                                            title="Fuera de horario"
+                                          >
+                                            ⚠ fuera de horario
+                                          </p>
+                                        )}
 
                                         {/* Footer: hora + precio */}
                                         <div className={cn(
@@ -2973,6 +3125,39 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
         onOpenChange={(o) => { if (!o) setBloqueNotaEditando(null) }}
         onSave={handleGuardarBloqueEditado}
       />
+
+      <AlertDialog
+        open={!!fueraHorarioPending}
+        onOpenChange={(open) => {
+          if (!open) setFueraHorarioPending(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Fuera de horario</AlertDialogTitle>
+            <AlertDialogDescription>
+              {fueraHorarioPending
+                ? fueraHorarioPending.esDescanso
+                  ? `${fueraHorarioPending.nombre} tiene día de descanso ese día.`
+                  : `${fueraHorarioPending.nombre} está fuera de su horario de ese día: ${formatHora12(fueraHorarioPending.horaInicio)} a ${formatHora12(fueraHorarioPending.horaFin)}`
+                : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Elegir otra hora</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (!fueraHorarioPending) return
+                const { time, empleadoId } = fueraHorarioPending
+                setFueraHorarioPending(null)
+                openNuevaCitaSlot(time, empleadoId)
+              }}
+            >
+              Agendar de todos modos
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <NuevaCitaDialog
         open={dialogOpen}

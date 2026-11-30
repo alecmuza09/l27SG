@@ -1,7 +1,7 @@
 "use client"
 
 import type React from "react"
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -11,12 +11,33 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
 import { Textarea } from "@/components/ui/textarea"
 import { getServiciosActivosFromDB, type Servicio } from "@/lib/data/servicios"
-import { getEmpleadosParaAgendaPorSucursalYDia, type Empleado } from "@/lib/data/empleado-sucursal-dia"
+import {
+  getEmpleadosParaAgendaPorSucursalYDia,
+  getAsignacionesPorFecha,
+} from "@/lib/data/empleado-sucursal-dia"
+import { type Empleado } from "@/lib/data/empleados"
+import {
+  citaFueraDeHorario,
+  diaSemanaFromFecha,
+  getHorariosSemanalesByEmpleadoIds,
+  resolverHorarioEfectivo,
+} from "@/lib/data/empleado-horario-semanal"
 import { getSucursalesActivasFromDB, type Sucursal } from "@/lib/data/sucursales"
 import { updateCita, type Cita } from "@/lib/data/citas"
 import { Loader2, ChevronsUpDown, UserRound } from "lucide-react"
 import { toast } from "sonner"
 import { getCurrentUser } from "@/lib/auth"
+import { formatHora12 } from "@/lib/utils"
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 
 /** Misma convención que la agenda Kanban (UI → BD). */
 const ESTADOS_DB = {
@@ -71,6 +92,9 @@ export function EditarCitaDialog({
   const [isLoadingServicios, setIsLoadingServicios] = useState(false)
   const [isLoadingEmpleados, setIsLoadingEmpleados] = useState(false)
   const [servicioPopoverOpen, setServicioPopoverOpen] = useState(false)
+  const [fueraHorarioDialogOpen, setFueraHorarioDialogOpen] = useState(false)
+  const [fueraHorarioMsg, setFueraHorarioMsg] = useState("")
+  const pendingSaveRef = useRef(false)
 
   const [citaForm, setCitaForm] = useState({
     servicioId: "",
@@ -139,6 +163,49 @@ export function EditarCitaDialog({
 
   const servicioSeleccionado = servicios.find((s) => s.id === citaForm.servicioId)
 
+  const guardarCita = async () => {
+    if (!cita || !servicioSeleccionado) return
+
+    const horaNorm = citaForm.horaInicio.substring(0, 5)
+    const estadoBD = mapearEstadoABD(citaForm.estadoUI) as
+      | "pendiente"
+      | "confirmada"
+      | "en-progreso"
+      | "completada"
+      | "cancelada"
+      | "no-asistio"
+
+    const pagado =
+      estadoBD === "completada" ? citaForm.estadoUI === "pagado" : false
+
+    const editor = getCurrentUser()
+    const modificadoPor = editor ? (editor.name || editor.email || "Sistema") : "Sistema"
+
+    const result = await updateCita(cita.id, {
+      servicio_id: citaForm.servicioId,
+      empleado_id: citaForm.empleadoId,
+      sucursal_id: citaForm.sucursalId || undefined,
+      fecha: citaForm.fecha,
+      hora_inicio: horaNorm,
+      duracion: servicioSeleccionado.duracion,
+      precio: servicioSeleccionado.precio,
+      notas: citaForm.notas || undefined,
+      estado: estadoBD,
+      pagado,
+      creadoPor: cita.creadoPor,
+      modificadoPor,
+    })
+
+    if (!result.success) {
+      toast.error(`Error al actualizar cita: ${result.error || "Error desconocido"}`)
+      return
+    }
+
+    toast.success("Cita actualizada exitosamente")
+    onCitaUpdated()
+    onOpenChange(false)
+  }
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!cita) return
@@ -159,44 +226,44 @@ export function EditarCitaDialog({
       }
 
       const horaNorm = citaForm.horaInicio.substring(0, 5)
-      const estadoBD = mapearEstadoABD(citaForm.estadoUI) as
-        | "pendiente"
-        | "confirmada"
-      | "en-progreso"
-      | "completada"
-      | "cancelada"
-      | "no-asistio"
+      const duracion = servicioSeleccionado.duracion
+      let totalM =
+        Number(horaNorm.split(":")[0]) * 60 + Number(horaNorm.split(":")[1]) + duracion
+      totalM = Math.min(Math.max(totalM, 0), 23 * 60 + 59)
+      const finNueva = `${String(Math.floor(totalM / 60)).padStart(2, "0")}:${String(totalM % 60).padStart(2, "0")}`
 
-      const pagado =
-        estadoBD === "completada" ? citaForm.estadoUI === "pagado" : false
-
-      const editor = getCurrentUser()
-      const modificadoPor = editor ? (editor.name || editor.email || "Sistema") : "Sistema"
-
-      const result = await updateCita(cita.id, {
-        servicio_id: citaForm.servicioId,
-        empleado_id: citaForm.empleadoId,
-        sucursal_id: citaForm.sucursalId || undefined,
-        fecha: citaForm.fecha,
-        hora_inicio: horaNorm,
-        duracion: servicioSeleccionado.duracion,
-        precio: servicioSeleccionado.precio,
-        notas: citaForm.notas || undefined,
-        estado: estadoBD,
-        pagado,
-        creadoPor: cita.creadoPor,
-        modificadoPor,
-      })
-
-      if (!result.success) {
-        toast.error(`Error al actualizar cita: ${result.error || "Error desconocido"}`)
-        setIsSubmitting(false)
-        return
+      const sucursalForm =
+        sucursales.find((s) => s.id === (citaForm.sucursalId || sucursalId)) ?? null
+      if (sucursalForm?.usarHorarioSemanal) {
+        const emp = empleados.find((e) => e.id === citaForm.empleadoId)
+        if (emp) {
+          const [horarios, asignaciones] = await Promise.all([
+            getHorariosSemanalesByEmpleadoIds([emp.id]),
+            getAsignacionesPorFecha(citaForm.fecha),
+          ])
+          const dia = diaSemanaFromFecha(citaForm.fecha)
+          const horario = resolverHorarioEfectivo({
+            usarHorarioSemanal: true,
+            horarioBase: { horaInicio: emp.horarioInicio, horaFin: emp.horarioFin },
+            filaSemanal: horarios.get(emp.id)?.get(dia),
+            asignacionDia: asignaciones.get(emp.id) ?? null,
+          })
+          if (citaFueraDeHorario(horaNorm, finNueva, horario)) {
+            const nombre = `${emp.nombre} ${emp.apellido}`.trim()
+            setFueraHorarioMsg(
+              horario.esDescansoSemanal || !horario.trabaja
+                ? `${nombre} tiene día de descanso ese día.`
+                : `${nombre} está fuera de su horario de ese día: ${formatHora12(horario.horaInicio)} a ${formatHora12(horario.horaFin)}`,
+            )
+            pendingSaveRef.current = true
+            setFueraHorarioDialogOpen(true)
+            setIsSubmitting(false)
+            return
+          }
+        }
       }
 
-      toast.success("Cita actualizada exitosamente")
-      onCitaUpdated()
-      onOpenChange(false)
+      await guardarCita()
     } catch (error: any) {
       console.error("Error inesperado:", error)
       toast.error("Error inesperado al actualizar la cita")
@@ -208,6 +275,7 @@ export function EditarCitaDialog({
   if (!cita) return null
 
   return (
+    <>
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-2xl max-h-[90vh] flex flex-col p-0 gap-0">
         <DialogHeader className="px-6 pt-6 pb-4 flex-shrink-0">
@@ -415,6 +483,48 @@ export function EditarCitaDialog({
         </form>
       </DialogContent>
     </Dialog>
+
+    <AlertDialog
+      open={fueraHorarioDialogOpen}
+      onOpenChange={(v) => {
+        setFueraHorarioDialogOpen(v)
+        if (!v) pendingSaveRef.current = false
+      }}
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Fuera de horario</AlertDialogTitle>
+          <AlertDialogDescription>{fueraHorarioMsg}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Elegir otra hora</AlertDialogCancel>
+          <AlertDialogAction
+            type="button"
+            onClick={() => {
+              if (!pendingSaveRef.current) {
+                setFueraHorarioDialogOpen(false)
+                return
+              }
+              setFueraHorarioDialogOpen(false)
+              pendingSaveRef.current = false
+              void (async () => {
+                setIsSubmitting(true)
+                try {
+                  await guardarCita()
+                } catch {
+                  toast.error("Error inesperado al actualizar la cita")
+                } finally {
+                  setIsSubmitting(false)
+                }
+              })()
+            }}
+          >
+            Agendar de todos modos
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+    </>
   )
 }
 

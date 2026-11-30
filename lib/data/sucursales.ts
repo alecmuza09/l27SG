@@ -10,6 +10,8 @@ export interface Sucursal {
   activa: boolean
   ciudad: string
   pais: string
+  /** Si true, la agenda usa horario por día desde empleado_horario_semanal. */
+  usarHorarioSemanal: boolean
 }
 
 export const MOCK_SUCURSALES: Sucursal[] = [
@@ -23,6 +25,7 @@ export const MOCK_SUCURSALES: Sucursal[] = [
     activa: true,
     ciudad: "Monterrey",
     pais: "México",
+    usarHorarioSemanal: false,
   },
   {
     id: "2",
@@ -34,6 +37,7 @@ export const MOCK_SUCURSALES: Sucursal[] = [
     activa: true,
     ciudad: "Monterrey",
     pais: "México",
+    usarHorarioSemanal: false,
   },
   {
     id: "3",
@@ -45,6 +49,7 @@ export const MOCK_SUCURSALES: Sucursal[] = [
     activa: true,
     ciudad: "Monterrey",
     pais: "México",
+    usarHorarioSemanal: false,
   },
   {
     id: "4",
@@ -56,6 +61,7 @@ export const MOCK_SUCURSALES: Sucursal[] = [
     activa: true,
     ciudad: "Monterrey",
     pais: "México",
+    usarHorarioSemanal: false,
   },
   {
     id: "5",
@@ -67,6 +73,7 @@ export const MOCK_SUCURSALES: Sucursal[] = [
     activa: true,
     ciudad: "Monterrey",
     pais: "México",
+    usarHorarioSemanal: false,
   },
   {
     id: "6",
@@ -78,6 +85,7 @@ export const MOCK_SUCURSALES: Sucursal[] = [
     activa: true,
     ciudad: "Monterrey",
     pais: "México",
+    usarHorarioSemanal: false,
   },
   {
     id: "7",
@@ -89,6 +97,7 @@ export const MOCK_SUCURSALES: Sucursal[] = [
     activa: true,
     ciudad: "Monterrey",
     pais: "México",
+    usarHorarioSemanal: false,
   },
   {
     id: "8",
@@ -100,6 +109,7 @@ export const MOCK_SUCURSALES: Sucursal[] = [
     activa: true,
     ciudad: "Monterrey",
     pais: "México",
+    usarHorarioSemanal: false,
   },
   {
     id: "9",
@@ -111,6 +121,7 @@ export const MOCK_SUCURSALES: Sucursal[] = [
     activa: true,
     ciudad: "Monterrey",
     pais: "México",
+    usarHorarioSemanal: false,
   },
   {
     id: "10",
@@ -122,6 +133,7 @@ export const MOCK_SUCURSALES: Sucursal[] = [
     activa: true,
     ciudad: "Monterrey",
     pais: "México",
+    usarHorarioSemanal: false,
   },
   {
     id: "11",
@@ -133,6 +145,7 @@ export const MOCK_SUCURSALES: Sucursal[] = [
     activa: true,
     ciudad: "Monterrey",
     pais: "México",
+    usarHorarioSemanal: false,
   },
 ]
 
@@ -165,6 +178,7 @@ function transformSucursal(sucursal: SucursalRow): Sucursal {
     activa: sucursal.activa ?? true,
     ciudad: sucursal.ciudad || '',
     pais: sucursal.pais || 'México',
+    usarHorarioSemanal: sucursal.usar_horario_semanal === true,
   }
 }
 

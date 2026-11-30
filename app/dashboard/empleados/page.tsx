@@ -54,7 +54,13 @@ import {
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Checkbox } from "@/components/ui/checkbox"
+import { Switch } from "@/components/ui/switch"
 import { getSucursalesActivasFromDB, getSucursalesByIdsFromDB, type Sucursal } from "@/lib/data/sucursales"
+import {
+  getHorarioSemanalEmpleado,
+  upsertHorariosSemanales,
+  type FilaHorarioSemanalUpsert,
+} from "@/lib/data/empleado-horario-semanal"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { toast } from "sonner"
 import {
@@ -1419,6 +1425,52 @@ function EditarEmpleadoDialog({
   const [citasWarningOpen, setCitasWarningOpen] = useState(false)
   const [citasWarningLista, setCitasWarningLista] = useState<CitaPendienteResumen[]>([])
   const diasSemana = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"]
+  const defaultHorarioSemanal = (): FilaHorarioSemanalUpsert[] =>
+    diasSemana.map((_, i) => ({
+      diaSemana: i,
+      trabaja: (empleado.diasTrabajo || []).includes(i),
+      horaInicio: empleado.horarioInicio?.substring(0, 5) || "09:00",
+      horaFin: empleado.horarioFin?.substring(0, 5) || "18:00",
+    }))
+  const [horarioSemanal, setHorarioSemanal] = useState<FilaHorarioSemanalUpsert[]>(defaultHorarioSemanal)
+  const [loadingHorarioSemanal, setLoadingHorarioSemanal] = useState(true)
+
+  const sucursalEmpleada = sucursales.find((s) => s.id === formData.sucursalId)
+  const usarHorarioSemanalActivo = sucursalEmpleada?.usarHorarioSemanal === true
+
+  useEffect(() => {
+    let cancelled = false
+    async function load() {
+      setLoadingHorarioSemanal(true)
+      try {
+        const filas = await getHorarioSemanalEmpleado(empleado.id)
+        if (cancelled) return
+        if (filas.length === 0) {
+          setHorarioSemanal(defaultHorarioSemanal())
+        } else {
+          const byDia = new Map(filas.map((f) => [f.diaSemana, f]))
+          setHorarioSemanal(
+            diasSemana.map((_, i) => {
+              const f = byDia.get(i)
+              return {
+                diaSemana: i,
+                trabaja: f ? f.trabaja : false,
+                horaInicio: f?.horaInicio || empleado.horarioInicio?.substring(0, 5) || "09:00",
+                horaFin: f?.horaFin || empleado.horarioFin?.substring(0, 5) || "18:00",
+              }
+            }),
+          )
+        }
+      } finally {
+        if (!cancelled) setLoadingHorarioSemanal(false)
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- solo al montar / cambiar empleada
+  }, [empleado.id])
 
   const guardarCambios = async () => {
     setIsSubmitting(true)
@@ -1438,13 +1490,22 @@ function EditarEmpleadoDialog({
         fecha_contrato_hasta: formData.fechaContratoHasta.trim() || null,
       })
 
-      if (result.success) {
-        toast.success("Empleado actualizado exitosamente")
+      if (!result.success) {
+        toast.error(`Error al actualizar empleado: ${result.error}`)
+        return
+      }
+
+      const horResult = await upsertHorariosSemanales(empleado.id, horarioSemanal)
+      if (!horResult.success) {
+        toast.error(`Empleada actualizada, pero falló el horario semanal: ${horResult.error}`)
         onSuccess()
         onClose()
-      } else {
-        toast.error(`Error al actualizar empleado: ${result.error}`)
+        return
       }
+
+      toast.success("Empleado actualizado exitosamente")
+      onSuccess()
+      onClose()
     } catch (error: any) {
       console.error("Error inesperado:", error)
       toast.error("Error inesperado al actualizar el empleado")
@@ -1625,6 +1686,79 @@ function EditarEmpleadoDialog({
             </div>
           ))}
         </div>
+      </div>
+
+      <div className="space-y-3 rounded-md border p-3">
+        <div className="space-y-1">
+          <Label>Horario semanal</Label>
+          {!usarHorarioSemanalActivo && (
+            <p className="text-xs text-muted-foreground">
+              Aún no está activo en esta sucursal
+            </p>
+          )}
+        </div>
+        {loadingHorarioSemanal ? (
+          <div className="flex items-center gap-2 text-sm text-muted-foreground py-2">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            Cargando horario semanal...
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {horarioSemanal.map((fila) => (
+              <div
+                key={fila.diaSemana}
+                className="grid grid-cols-[7rem_auto_1fr_1fr] items-center gap-2"
+              >
+                <span className="text-sm">{diasSemana[fila.diaSemana]}</span>
+                <div className="flex items-center gap-2">
+                  <Switch
+                    checked={fila.trabaja}
+                    onCheckedChange={(checked) => {
+                      setHorarioSemanal((prev) =>
+                        prev.map((f) =>
+                          f.diaSemana === fila.diaSemana ? { ...f, trabaja: checked } : f,
+                        ),
+                      )
+                    }}
+                    id={`hs-trabaja-${fila.diaSemana}`}
+                  />
+                  <label
+                    htmlFor={`hs-trabaja-${fila.diaSemana}`}
+                    className="text-xs text-muted-foreground whitespace-nowrap"
+                  >
+                    {fila.trabaja ? "Trabaja" : "Descanso"}
+                  </label>
+                </div>
+                <Input
+                  type="time"
+                  value={fila.horaInicio || "09:00"}
+                  disabled={!fila.trabaja}
+                  onChange={(e) => {
+                    const v = e.target.value
+                    setHorarioSemanal((prev) =>
+                      prev.map((f) =>
+                        f.diaSemana === fila.diaSemana ? { ...f, horaInicio: v } : f,
+                      ),
+                    )
+                  }}
+                />
+                <Input
+                  type="time"
+                  value={fila.horaFin || "18:00"}
+                  disabled={!fila.trabaja}
+                  onChange={(e) => {
+                    const v = e.target.value
+                    setHorarioSemanal((prev) =>
+                      prev.map((f) =>
+                        f.diaSemana === fila.diaSemana ? { ...f, horaFin: v } : f,
+                      ),
+                    )
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="space-y-2">

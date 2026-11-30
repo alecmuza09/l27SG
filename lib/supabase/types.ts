@@ -15,6 +15,7 @@ export type Database = {
           ciudad: string | null
           pais: string | null
           activa: boolean
+          usar_horario_semanal: boolean
           created_at: string
           updated_at: string
         }
@@ -28,6 +29,7 @@ export type Database = {
           ciudad?: string | null
           pais?: string | null
           activa?: boolean
+          usar_horario_semanal?: boolean
           created_at?: string
           updated_at?: string
         }
@@ -41,6 +43,7 @@ export type Database = {
           ciudad?: string | null
           pais?: string | null
           activa?: boolean
+          usar_horario_semanal?: boolean
           created_at?: string
           updated_at?: string
         }
@@ -367,6 +370,38 @@ export type Database = {
           fecha?: string
           bloques?: unknown
           updated_at?: string | null
+        }
+      }
+      empleado_horario_semanal: {
+        Row: {
+          id: string
+          empleado_id: string
+          dia_semana: number
+          trabaja: boolean
+          hora_inicio: string | null
+          hora_fin: string | null
+          created_at: string
+          updated_at: string
+        }
+        Insert: {
+          id?: string
+          empleado_id: string
+          dia_semana: number
+          trabaja?: boolean
+          hora_inicio?: string | null
+          hora_fin?: string | null
+          created_at?: string
+          updated_at?: string
+        }
+        Update: {
+          id?: string
+          empleado_id?: string
+          dia_semana?: number
+          trabaja?: boolean
+          hora_inicio?: string | null
+          hora_fin?: string | null
+          created_at?: string
+          updated_at?: string
         }
       }
     }

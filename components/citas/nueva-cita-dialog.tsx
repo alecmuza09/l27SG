@@ -15,7 +15,18 @@ import { Badge } from "@/components/ui/badge"
 import { Separator } from "@/components/ui/separator"
 import { searchClientes, createCliente, type Cliente } from "@/lib/data/clientes"
 import { getServiciosActivosFromDB, type Servicio } from "@/lib/data/servicios"
-import { getEmpleadosParaAgendaPorSucursalYDia, type Empleado } from "@/lib/data/empleado-sucursal-dia"
+import {
+  getEmpleadosParaAgendaPorSucursalYDia,
+  getAsignacionesPorFecha,
+} from "@/lib/data/empleado-sucursal-dia"
+import { type Empleado } from "@/lib/data/empleados"
+import {
+  citaFueraDeHorario,
+  diaSemanaFromFecha,
+  getHorariosSemanalesByEmpleadoIds,
+  resolverHorarioEfectivo,
+} from "@/lib/data/empleado-horario-semanal"
+import { getSucursalByIdFromDB } from "@/lib/data/sucursales"
 import {
   createCita,
   getCitasByDateAndSucursalFromDB,
@@ -156,6 +167,8 @@ export function NuevaCitaDialog({
   // ── Estado: envío ──────────────────────────────────────────────────────────
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [overlapDialogOpen, setOverlapDialogOpen] = useState(false)
+  const [fueraHorarioDialogOpen, setFueraHorarioDialogOpen] = useState(false)
+  const [fueraHorarioMsg, setFueraHorarioMsg] = useState("")
   const pendingClienteIdRef = useRef<string | null>(null)
 
   // ── Comida / descanso rápido en agenda (solo si hay callback) ─────────────
@@ -364,6 +377,71 @@ export function NuevaCitaDialog({
     })
   }
 
+  async function detectarFueraDeHorario(): Promise<{
+    nombre: string
+    horaInicio: string
+    horaFin: string
+    esDescanso: boolean
+  } | null> {
+    const suc = await getSucursalByIdFromDB(sucursalId)
+    if (!suc?.usarHorarioSemanal) return null
+
+    const empIds = [...new Set(serviciosItems.map((it) => it.empleadoId).filter(Boolean))]
+    const [horarios, asignaciones] = await Promise.all([
+      getHorariosSemanalesByEmpleadoIds(empIds),
+      getAsignacionesPorFecha(fechaGeneral),
+    ])
+    const dia = diaSemanaFromFecha(fechaGeneral)
+
+    for (const item of serviciosItems) {
+      const emp = empleados.find((e) => e.id === item.empleadoId)
+      const svc = servicios.find((s) => s.id === item.servicioId)
+      if (!emp || !svc) continue
+      const horaNorm = item.horaInicio.substring(0, 5)
+      let totalM = minsHora(horaNorm) + svc.duracion
+      totalM = Math.min(Math.max(totalM, 0), 23 * 60 + 59)
+      const finNueva = `${String(Math.floor(totalM / 60)).padStart(2, "0")}:${String(totalM % 60).padStart(2, "0")}`
+      const horario = resolverHorarioEfectivo({
+        usarHorarioSemanal: true,
+        horarioBase: { horaInicio: emp.horarioInicio, horaFin: emp.horarioFin },
+        filaSemanal: horarios.get(emp.id)?.get(dia),
+        asignacionDia: asignaciones.get(emp.id) ?? null,
+      })
+      if (citaFueraDeHorario(horaNorm, finNueva, horario)) {
+        return {
+          nombre: `${emp.nombre} ${emp.apellido}`.trim(),
+          horaInicio: horario.horaInicio,
+          horaFin: horario.horaFin,
+          esDescanso: horario.esDescansoSemanal || !horario.trabaja,
+        }
+      }
+    }
+    return null
+  }
+
+  const continuarCreacionTrasAvisos = async (clienteId: string) => {
+    setIsSubmitting(true)
+    try {
+      const fuera = await detectarFueraDeHorario()
+      if (fuera) {
+        pendingClienteIdRef.current = clienteId
+        setFueraHorarioMsg(
+          fuera.esDescanso
+            ? `${fuera.nombre} tiene día de descanso ese día.`
+            : `${fuera.nombre} está fuera de su horario de ese día: ${formatHora12(fuera.horaInicio)} a ${formatHora12(fuera.horaFin)}`,
+        )
+        setFueraHorarioDialogOpen(true)
+        setIsSubmitting(false)
+        return
+      }
+      await crearCitasEnServidor(clienteId)
+    } catch {
+      toast.error("Error inesperado al crear las citas")
+    } finally {
+      setIsSubmitting(false)
+    }
+  }
+
   const handleOverlapContinue = () => {
     const id = pendingClienteIdRef.current
     if (!id) {
@@ -371,6 +449,16 @@ export function NuevaCitaDialog({
       return
     }
     setOverlapDialogOpen(false)
+    void continuarCreacionTrasAvisos(id)
+  }
+
+  const handleFueraHorarioContinue = () => {
+    const id = pendingClienteIdRef.current
+    if (!id) {
+      setFueraHorarioDialogOpen(false)
+      return
+    }
+    setFueraHorarioDialogOpen(false)
     void (async () => {
       setIsSubmitting(true)
       try {
@@ -450,7 +538,7 @@ export function NuevaCitaDialog({
         return
       }
 
-      await crearCitasEnServidor(clienteIdFinal)
+      await continuarCreacionTrasAvisos(clienteIdFinal)
     } catch {
       toast.error("Error inesperado al crear las citas")
     } finally {
@@ -982,28 +1070,50 @@ export function NuevaCitaDialog({
   )
 
   const overlapHorarioAlert = (
-    <AlertDialog
-      open={overlapDialogOpen}
-      onOpenChange={(v) => {
-        setOverlapDialogOpen(v)
-        if (!v) pendingClienteIdRef.current = null
-      }}
-    >
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Horario ocupado</AlertDialogTitle>
-          <AlertDialogDescription>
-            Ya existe una cita en este horario para la empleada seleccionada. ¿Deseas continuar de todas formas?
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancelar</AlertDialogCancel>
-          <AlertDialogAction type="button" onClick={() => handleOverlapContinue()}>
-            Continuar
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <>
+      <AlertDialog
+        open={overlapDialogOpen}
+        onOpenChange={(v) => {
+          setOverlapDialogOpen(v)
+          if (!v) pendingClienteIdRef.current = null
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Horario ocupado</AlertDialogTitle>
+            <AlertDialogDescription>
+              Ya existe una cita en este horario para la empleada seleccionada. ¿Deseas continuar de todas formas?
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancelar</AlertDialogCancel>
+            <AlertDialogAction type="button" onClick={() => handleOverlapContinue()}>
+              Continuar
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog
+        open={fueraHorarioDialogOpen}
+        onOpenChange={(v) => {
+          setFueraHorarioDialogOpen(v)
+          if (!v) pendingClienteIdRef.current = null
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Fuera de horario</AlertDialogTitle>
+            <AlertDialogDescription>{fueraHorarioMsg}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Elegir otra hora</AlertDialogCancel>
+            <AlertDialogAction type="button" onClick={() => handleFueraHorarioContinue()}>
+              Agendar de todos modos
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   )
 
   // ─── Render ────────────────────────────────────────────────────────────────

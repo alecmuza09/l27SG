@@ -4,6 +4,10 @@
 
 import { supabase } from "@/lib/supabase/client"
 import { transformEmpleado, type Empleado } from "@/lib/data/empleados"
+import {
+  diaSemanaFromFecha,
+  getHorariosSemanalesByEmpleadoIds,
+} from "@/lib/data/empleado-horario-semanal"
 
 export interface GuardarAsignacionParams {
   empleadoId: string
@@ -125,10 +129,31 @@ function filtrarPorRespetarDiasTrabajo(
   fecha: string,
   idsExentos: Set<string>,
 ): Empleado[] {
-  const diaSemana = new Date(fecha + "T12:00:00").getDay()
+  const diaSemana = diaSemanaFromFecha(fecha)
   return empleados.filter((e) => {
     if (!e.respetarDiasTrabajo) return true
     if (idsExentos.has(e.id)) return true
+    if (!e.diasTrabajo || e.diasTrabajo.length === 0) return true
+    return e.diasTrabajo.includes(diaSemana)
+  })
+}
+
+/**
+ * Con usar_horario_semanal: si hay fila ese día, manda `trabaja`
+ * (exenta si asignación o cita no cancelada). Sin fila → respetarDiasTrabajo legacy.
+ */
+function filtrarVisibilidadConHorarioSemanal(
+  empleados: Empleado[],
+  fecha: string,
+  idsExentos: Set<string>,
+  horariosPorEmpleado: Map<string, Map<number, { trabaja: boolean }>>,
+): Empleado[] {
+  const diaSemana = diaSemanaFromFecha(fecha)
+  return empleados.filter((e) => {
+    if (idsExentos.has(e.id)) return true
+    const fila = horariosPorEmpleado.get(e.id)?.get(diaSemana)
+    if (fila) return fila.trabaja !== false
+    if (!e.respetarDiasTrabajo) return true
     if (!e.diasTrabajo || e.diasTrabajo.length === 0) return true
     return e.diasTrabajo.includes(diaSemana)
   })
@@ -216,6 +241,24 @@ export async function getEmpleadosParaAgendaPorSucursalYDia(
       ...((overridesRows as { empleado_id: string }[] | null)?.map((r) => r.empleado_id) ?? []),
       ...((citasRows as { empleado_id: string }[] | null)?.map((r) => r.empleado_id) ?? []),
     ])
+
+    let usarHorarioSemanal = false
+    try {
+      const { data: sucRow } = await supabase
+        .from("sucursales")
+        .select("usar_horario_semanal")
+        .eq("id", sucursalId)
+        .maybeSingle()
+      usarHorarioSemanal = (sucRow as { usar_horario_semanal?: boolean } | null)?.usar_horario_semanal === true
+    } catch {
+      usarHorarioSemanal = false
+    }
+
+    if (usarHorarioSemanal) {
+      const horarios = await getHorariosSemanalesByEmpleadoIds(conVigenciaValida.map((e) => e.id))
+      return filtrarVisibilidadConHorarioSemanal(conVigenciaValida, fecha, idsExentos, horarios)
+    }
+
     return filtrarPorRespetarDiasTrabajo(conVigenciaValida, fecha, idsExentos)
   } catch (e) {
     console.error("getEmpleadosParaAgendaPorSucursalYDia:", e)
