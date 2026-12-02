@@ -672,6 +672,8 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
   /** Fecha/sucursal a la que pertenecen los datos ya pintados (solo se actualiza en el commit atómico). */
   const [agendaDatosKey, setAgendaDatosKey] = useState<{ fecha: string; sucursalId: string } | null>(null)
   const [siTrabajaHoyEmpleado, setSiTrabajaHoyEmpleado] = useState<Empleado | null>(null)
+  /** true cuando el diálogo de horas se abrió desde "Cambiar horario de hoy…" (empleada que trabaja). */
+  const [siTrabajaHoyEsCambioHorario, setSiTrabajaHoyEsCambioHorario] = useState(false)
   /** Bloque manual de descanso día completo a borrar al confirmar horas (caso semanal=descanso). */
   const [siTrabajaHoyBloqueAEliminarId, setSiTrabajaHoyBloqueAEliminarId] = useState<string | null>(null)
   /** Confirmación previa al quitar un bloque manual vía "Sí trabaja hoy". */
@@ -1546,6 +1548,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
 
       // Semanal dice descanso → pedir horas y luego borrar bloque + upsert excepción.
       setSiTrabajaHoyBloqueAEliminarId(bloque.id)
+      setSiTrabajaHoyEsCambioHorario(false)
       setSiTrabajaHoraInicio((empleado.horarioInicio || "09:00").substring(0, 5))
       setSiTrabajaHoraFin((empleado.horarioFin || "18:00").substring(0, 5))
       setSiTrabajaHoyEmpleado(empleado)
@@ -1597,12 +1600,49 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
       }
       const horas = calcularHorasSiTrabajaHoy(empleado)
       setSiTrabajaHoyBloqueAEliminarId(null)
+      setSiTrabajaHoyEsCambioHorario(false)
       setSiTrabajaHoyEmpleado(empleado)
       setSiTrabajaHoraInicio(horas.inicio)
       setSiTrabajaHoraFin(horas.fin)
     },
     [usarHorarioSemanalVista, calcularHorasSiTrabajaHoy],
   )
+
+  /**
+   * "Cambiar horario de hoy…": mismo diálogo de horas que "Sí trabaja hoy",
+   * precargado con el horario efectivo actual de la empleada (que ya trabaja).
+   */
+  const abrirCambiarHorarioHoy = useCallback(
+    (empleado: Empleado) => {
+      if (!usarHorarioSemanalVista) return
+      const horario = getHorarioEfectivoEmpleado(empleado)
+      setSiTrabajaHoyBloqueAEliminarId(null)
+      setSiTrabajaHoyEsCambioHorario(true)
+      setSiTrabajaHoyEmpleado(empleado)
+      setSiTrabajaHoraInicio(
+        (horario.horaInicio || empleado.horarioInicio || "09:00").substring(0, 5),
+      )
+      setSiTrabajaHoraFin((horario.horaFin || empleado.horarioFin || "18:00").substring(0, 5))
+    },
+    [usarHorarioSemanalVista, getHorarioEfectivoEmpleado],
+  )
+
+  /** Citas activas de la empleada hoy que quedarían fuera del horario indicado en el diálogo. */
+  const citasFueraDelNuevoHorario = useMemo(() => {
+    if (!siTrabajaHoyEmpleado) return 0
+    if (!siTrabajaHoraInicio || !siTrabajaHoraFin || siTrabajaHoraFin <= siTrabajaHoraInicio) return 0
+    const nuevoHorario = {
+      horaInicio: siTrabajaHoraInicio,
+      horaFin: siTrabajaHoraFin,
+      trabaja: true,
+    }
+    return citasFiltradas.filter(
+      (c) =>
+        c.empleadoId === siTrabajaHoyEmpleado.id &&
+        citaOcupaFranjaEnAgenda(c) &&
+        citaFueraDeHorario(c.horaInicio, c.horaFin, nuevoHorario),
+    ).length
+  }, [siTrabajaHoyEmpleado, siTrabajaHoraInicio, siTrabajaHoraFin, citasFiltradas])
 
   /** "Descanso por horas…": abre Comidas y descansos con la empleada y una franja precargada. */
   const abrirDescansoPorHoras = useCallback(
@@ -2179,6 +2219,14 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                         !vacacionEmpleado &&
                         !ausenciaDiaCompleto &&
                         !descansoHoy
+                      // Empleada que ya trabaja hoy: ajustar su horario de hoy (las que están en descanso usan "Sí trabaja hoy").
+                      const puedeCambiarHorarioHoy =
+                        usarHorarioSemanalVista &&
+                        !vacacionEmpleado &&
+                        !ausenciaDiaCompleto &&
+                        !descansoHoy &&
+                        !esDescansoSemanalConCitas &&
+                        horarioEfectivo.trabaja
                       const puedeCambiarDiaDescanso =
                         usarHorarioSemanalVista &&
                         !vacacionEmpleado &&
@@ -2190,6 +2238,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                       const mostrarMenuNombre =
                         isAdmin ||
                         puedeSiTrabajaHoyEnMenu ||
+                        puedeCambiarHorarioHoy ||
                         puedeDescansoPorHoras ||
                         puedeCambiarDiaDescanso
                       const notaDescansoAuto = excepcionHoy && !excepcionHoy.trabaja
@@ -2302,10 +2351,16 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                     Sí trabaja hoy
                                   </DropdownMenuItem>
                                 )}
+                                {puedeCambiarHorarioHoy && (
+                                  <DropdownMenuItem onSelect={() => abrirCambiarHorarioHoy(empleado)}>
+                                    <Clock className="mr-2 h-4 w-4" />
+                                    Cambiar horario de hoy…
+                                  </DropdownMenuItem>
+                                )}
                                 {puedeDescansoPorHoras && (
                                   <DropdownMenuItem onSelect={() => abrirDescansoPorHoras(empleado)}>
                                     <BedDouble className="mr-2 h-4 w-4" />
-                                    Descanso por horas…
+                                    Descanso por horas… (franja en que no trabaja)
                                   </DropdownMenuItem>
                                 )}
                                 {puedeCambiarDiaDescanso && (
@@ -3678,10 +3733,14 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Sí trabaja hoy</DialogTitle>
+            <DialogTitle>
+              {siTrabajaHoyEsCambioHorario ? "Cambiar horario de hoy" : "Sí trabaja hoy"}
+            </DialogTitle>
             <DialogDescription>
               {siTrabajaHoyEmpleado
-                ? `Define el horario de ${siTrabajaHoyEmpleado.nombre} ${siTrabajaHoyEmpleado.apellido} para este día.`
+                ? `Define el horario de ${siTrabajaHoyEmpleado.nombre} ${siTrabajaHoyEmpleado.apellido} para este día.${
+                    siTrabajaHoyEsCambioHorario ? " Fuera de este horario la agenda queda cerrada." : ""
+                  }`
                 : ""}
             </DialogDescription>
           </DialogHeader>
@@ -3705,6 +3764,17 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
               />
             </div>
           </div>
+          {citasFueraDelNuevoHorario > 0 && (
+            <p className="flex items-start gap-1.5 rounded-md border border-orange-200 bg-orange-50 px-2 py-1.5 text-xs text-orange-700 dark:border-orange-900 dark:bg-orange-950/30 dark:text-orange-300">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                {citasFueraDelNuevoHorario === 1
+                  ? "1 cita de esta empleada queda fuera del nuevo horario."
+                  : `${citasFueraDelNuevoHorario} citas de esta empleada quedan fuera del nuevo horario.`}{" "}
+                No se mueven ni se cancelan; solo se marcarán con advertencia.
+              </span>
+            </p>
+          )}
           <DialogFooter>
             <Button
               type="button"
@@ -3749,7 +3819,11 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                       return
                     }
                     toast.success(
-                      bloqueId ? "Día de descanso quitado y excepción guardada" : "Excepción guardada",
+                      bloqueId
+                        ? "Día de descanso quitado y excepción guardada"
+                        : siTrabajaHoyEsCambioHorario
+                          ? "Horario de hoy actualizado"
+                          : "Excepción guardada",
                     )
                     setSiTrabajaHoyEmpleado(null)
                     setSiTrabajaHoyBloqueAEliminarId(null)
