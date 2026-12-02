@@ -1539,6 +1539,26 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
     ],
   )
 
+  /**
+   * "Sí trabaja hoy" compartido (tarjeta de descanso y encabezado de empleada).
+   * - Bloque manual: pide confirmación (solo con horario semanal activo).
+   * - Descanso automático: abre el diálogo de horas con el horario base de la empleada.
+   */
+  const abrirSiTrabajaHoy = useCallback(
+    (empleado: Empleado, bloqueDescanso: BloqueAgenda | null | undefined) => {
+      if (bloqueDescanso) {
+        if (!usarHorarioSemanalVista) return
+        setSiTrabajaHoyConfirm({ empleado, bloque: bloqueDescanso })
+        return
+      }
+      setSiTrabajaHoyBloqueAEliminarId(null)
+      setSiTrabajaHoyEmpleado(empleado)
+      setSiTrabajaHoraInicio((empleado.horarioInicio || "09:00").substring(0, 5))
+      setSiTrabajaHoraFin((empleado.horarioFin || "18:00").substring(0, 5))
+    },
+    [usarHorarioSemanalVista],
+  )
+
   const handleGuardarBloqueEditado = async (actualizado: BloqueAgenda) => {
     // map conserva el resto de bloques (y sus notas) intactos
     const next = bloquesAgenda.map((b) => (b.id === actualizado.id ? actualizado : b))
@@ -1970,6 +1990,14 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                           ? "Día de descanso · con citas"
                           : `${horarioEfectivo.horaInicio} - ${horarioEfectivo.horaFin}`
                       const nombreEmpleada = `${empleado.nombre} ${empleado.apellido}`.trim()
+                      // Misma regla que la tarjeta de descanso: con bloque manual solo si hay horario semanal.
+                      const puedeSiTrabajaHoyDesdeNombre =
+                        descansoHoy &&
+                        !vacacionEmpleado &&
+                        !ausenciaDiaCompleto &&
+                        (bloqueDescansoHoy ? usarHorarioSemanalVista : true)
+                      // Admin siempre tiene "Cambiar sucursal"; recepción solo ve el menú si hay "Sí trabaja hoy".
+                      const mostrarMenuNombre = isAdmin || puedeSiTrabajaHoyDesdeNombre
                       const notaDescansoAuto = excepcionHoy && !excepcionHoy.trabaja
                         ? excepcionHoy.nota
                         : null
@@ -1996,12 +2024,15 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                             !noDisponible && "bg-background",
                           )}
                         >
-                          {isAdmin ? (
+                          {mostrarMenuNombre ? (
                             <DropdownMenu>
                               <DropdownMenuTrigger asChild>
                                 <button
                                   type="button"
-                                  className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-0.5 pl-0.5 pr-0 text-left outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+                                  className={cn(
+                                    "flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-0.5 pl-0.5 pr-0 text-left outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring",
+                                    descansoHoy && "cursor-pointer",
+                                  )}
                                   title={`${empleado.nombre} ${empleado.apellido} — opciones`}
                                 >
                                   <div
@@ -2069,13 +2100,23 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                 </button>
                               </DropdownMenuTrigger>
                               <DropdownMenuContent align="start" className="z-[200]">
-                                <DropdownMenuItem
-                                  onSelect={() => setCambiarSucursalEmpleado(empleado)}
-                                >
-                                  <Building2 className="mr-2 h-4 w-4" />
-                                  Cambiar sucursal para este día
-                                </DropdownMenuItem>
-                                {usarHorarioSemanalVista && tieneExcepcionTrabaja && (
+                                {puedeSiTrabajaHoyDesdeNombre && (
+                                  <DropdownMenuItem
+                                    onSelect={() => abrirSiTrabajaHoy(empleado, bloqueDescansoHoy)}
+                                  >
+                                    <CheckCircle className="mr-2 h-4 w-4" />
+                                    Sí trabaja hoy
+                                  </DropdownMenuItem>
+                                )}
+                                {isAdmin && (
+                                  <DropdownMenuItem
+                                    onSelect={() => setCambiarSucursalEmpleado(empleado)}
+                                  >
+                                    <Building2 className="mr-2 h-4 w-4" />
+                                    Cambiar sucursal para este día
+                                  </DropdownMenuItem>
+                                )}
+                                {isAdmin && usarHorarioSemanalVista && tieneExcepcionTrabaja && (
                                   <DropdownMenuItem
                                     onSelect={() => {
                                       void (async () => {
@@ -2249,12 +2290,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                     <>
                                       {usarHorarioSemanalVista && (
                                         <DropdownMenuItem
-                                          onSelect={() =>
-                                            setSiTrabajaHoyConfirm({
-                                              empleado,
-                                              bloque: bloqueDescanso,
-                                            })
-                                          }
+                                          onSelect={() => abrirSiTrabajaHoy(empleado, bloqueDescanso)}
                                         >
                                           <CheckCircle className="h-4 w-4 mr-2" />
                                           Sí trabaja hoy
@@ -2283,16 +2319,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                   ) : (
                                     <>
                                       <DropdownMenuItem
-                                        onSelect={() => {
-                                          setSiTrabajaHoyBloqueAEliminarId(null)
-                                          setSiTrabajaHoyEmpleado(empleado)
-                                          setSiTrabajaHoraInicio(
-                                            (empleado.horarioInicio || "09:00").substring(0, 5),
-                                          )
-                                          setSiTrabajaHoraFin(
-                                            (empleado.horarioFin || "18:00").substring(0, 5),
-                                          )
-                                        }}
+                                        onSelect={() => abrirSiTrabajaHoy(empleado, null)}
                                       >
                                         <CheckCircle className="h-4 w-4 mr-2" />
                                         Sí trabaja hoy
