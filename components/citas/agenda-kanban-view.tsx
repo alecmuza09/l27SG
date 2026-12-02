@@ -2201,7 +2201,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                       const labelHorario =
                         esDescansoSemanalConCitas
                           ? "Día de descanso · con citas"
-                          : `${horarioEfectivo.horaInicio} - ${horarioEfectivo.horaFin}`
+                          : `${formatHora12(horarioEfectivo.horaInicio)} - ${formatHora12(horarioEfectivo.horaFin)}`
                       const nombreEmpleada = `${empleado.nombre} ${empleado.apellido}`.trim()
                       // Misma regla que la tarjeta de descanso: con bloque manual solo si hay horario semanal.
                       const puedeSiTrabajaHoyDesdeNombre =
@@ -2786,7 +2786,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                               <BedDouble className="h-3 w-3 shrink-0" />
                                             )}
                                             <span className="tabular-nums">
-                                              {bloque.horaInicio?.substring(0, 5)}–{bloque.horaFin?.substring(0, 5)}
+                                              {formatHora12(bloque.horaInicio ?? "")}–{formatHora12(bloque.horaFin ?? "")}
                                             </span>
                                           </span>
                                           <DropdownMenu>
@@ -2887,7 +2887,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                             <UserX className="h-3 w-3 shrink-0" />
                                             <span className="capitalize truncate">{TIPO_AUSENCIA_LABELS[aus.tipo]}</span>
                                             <span className="tabular-nums opacity-80 shrink-0">
-                                              {aus.horaInicio?.substring(0, 5)}–{aus.horaFin?.substring(0, 5)}
+                                              {formatHora12(aus.horaInicio ?? "")}–{formatHora12(aus.horaFin ?? "")}
                                             </span>
                                           </span>
                                           <DropdownMenu>
@@ -3593,9 +3593,9 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                           <p className="text-sm font-medium truncate">{emp.nombre} {emp.apellido}</p>
                           <p className="text-xs text-muted-foreground">
                             {bloque.tipo === 'comida'
-                              ? `Comida: ${bloque.horaInicio?.substring(0, 5)} – ${bloque.horaFin?.substring(0, 5)}`
+                              ? `Comida: ${formatHora12(bloque.horaInicio ?? "")} – ${formatHora12(bloque.horaFin ?? "")}`
                               : bloqueTieneVentanaHoraria(bloque)
-                                ? `Descanso: ${bloque.horaInicio?.substring(0, 5)} – ${bloque.horaFin?.substring(0, 5)}`
+                                ? `Descanso: ${formatHora12(bloque.horaInicio ?? "")} – ${formatHora12(bloque.horaFin ?? "")}`
                                 : 'Día de descanso'}
                           </p>
                           {notaVisible && (
@@ -4135,7 +4135,9 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                   {(() => {
                     const [h, m] = editingDuracionCita.horaInicio.substring(0, 5).split(":").map(Number)
                     const total = h * 60 + m + nuevaDuracion
-                    return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`
+                    return formatHora12(
+                      `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`,
+                    )
                   })()}
                 </span>
               </p>
@@ -4302,7 +4304,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                           const val = `${String(h).padStart(2, "0")}:${m}`
                           return (
                             <SelectItem key={val} value={val}>
-                              {val}
+                              {formatHora12(val)}
                             </SelectItem>
                           )
                         })}
@@ -4325,7 +4327,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                           const val = `${String(h).padStart(2, "0")}:${m}`
                           return (
                             <SelectItem key={val} value={val}>
-                              {val}
+                              {formatHora12(val)}
                             </SelectItem>
                           )
                         })}
@@ -4477,7 +4479,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                           const h = Math.floor(i / 2) + 10
                           const m = i % 2 === 0 ? '00' : '30'
                           const val = `${String(h).padStart(2, '0')}:${m}`
-                          return <SelectItem key={val} value={val}>{val}</SelectItem>
+                          return <SelectItem key={val} value={val}>{formatHora12(val)}</SelectItem>
                         })}
                       </SelectContent>
                     </Select>
@@ -4493,7 +4495,7 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                           const h = Math.floor(i / 2) + 10
                           const m = i % 2 === 0 ? '00' : '30'
                           const val = `${String(h).padStart(2, '0')}:${m}`
-                          return <SelectItem key={val} value={val}>{val}</SelectItem>
+                          return <SelectItem key={val} value={val}>{formatHora12(val)}</SelectItem>
                         })}
                       </SelectContent>
                     </Select>
