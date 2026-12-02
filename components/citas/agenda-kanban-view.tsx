@@ -18,7 +18,12 @@ import { Badge } from "@/components/ui/badge"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Clock, UserRound as UserIcon, DollarSign, ChevronLeft, ChevronRight, ChevronDown, CalendarIcon, MapPin, Plus, Palmtree, Loader2, Edit, MoreVertical, UtensilsCrossed, BedDouble, X, ShoppingBag, Timer, UserX, CheckCircle, XCircle, FileText, Stethoscope, LogOut, AlertTriangle, History, Building2, ListPlus } from "lucide-react"
-import { getCitasByDateAndSucursalFromDB, getCitasByEmpleadoAndDateFromDB, type Cita } from "@/lib/data/citas"
+import {
+  getCitasByDateAndSucursalFromDB,
+  getCitasByEmpleadoAndDateFromDB,
+  contarCitasActivasEmpleadoEnFecha,
+  type Cita,
+} from "@/lib/data/citas"
 import { type Empleado } from "@/lib/data/empleados"
 import {
   getEmpleadosParaAgendaPorSucursalYDia,
@@ -689,6 +694,21 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
     esDescanso: boolean
   } | null>(null)
   const [empleadosAgendaTick, setEmpleadosAgendaTick] = useState(0)
+  /** "Cambiar día de descanso…" desde el menú del nombre. */
+  const [cambiarDescansoEmpleado, setCambiarDescansoEmpleado] = useState<{
+    empleado: Empleado
+    /** Hoy es su descanso (semanal/excepción): se pedirá horario para hoy. */
+    hoyEsDescanso: boolean
+  } | null>(null)
+  const [cambiarDescansoFecha, setCambiarDescansoFecha] = useState("")
+  const [cambiarDescansoHoraInicio, setCambiarDescansoHoraInicio] = useState("09:00")
+  const [cambiarDescansoHoraFin, setCambiarDescansoHoraFin] = useState("18:00")
+  const [cambiarDescansoCitas, setCambiarDescansoCitas] = useState<{
+    fecha: string
+    count: number | null
+    loading: boolean
+  } | null>(null)
+  const [guardandoCambioDescanso, setGuardandoCambioDescanso] = useState(false)
   const [cambiarSucursalEmpleado, setCambiarSucursalEmpleado] = useState<Empleado | null>(null)
   const [cambiarSucursalDestinoId, setCambiarSucursalDestinoId] = useState("")
   const [guardandoCambioSucursal, setGuardandoCambioSucursal] = useState(false)
@@ -1544,6 +1564,30 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
    * - Bloque manual: pide confirmación (solo con horario semanal activo).
    * - Descanso automático: abre el diálogo de horas con el horario base de la empleada.
    */
+  /**
+   * Horas por defecto para "Sí trabaja hoy": horario base de la empleada.
+   * Si ya tiene citas hoy, el inicio es la primera cita (la mañana queda fuera de horario)
+   * y el fin es el fin base (o el fin de la última cita si esta lo supera / el base no alcanza).
+   */
+  const calcularHorasSiTrabajaHoy = useCallback(
+    (empleado: Empleado): { inicio: string; fin: string } => {
+      const baseInicio = (empleado.horarioInicio || "09:00").substring(0, 5)
+      const baseFin = (empleado.horarioFin || "18:00").substring(0, 5)
+      const activas = citasFiltradas.filter(
+        (c) => c.empleadoId === empleado.id && citaOcupaFranjaEnAgenda(c),
+      )
+      if (activas.length === 0) return { inicio: baseInicio, fin: baseFin }
+      const inicio = activas
+        .map((c) => c.horaInicio.substring(0, 5))
+        .reduce((a, b) => (b < a ? b : a))
+      const finUltima = activas
+        .map((c) => c.horaFin.substring(0, 5))
+        .reduce((a, b) => (b > a ? b : a))
+      return { inicio, fin: finUltima > baseFin ? finUltima : baseFin }
+    },
+    [citasFiltradas],
+  )
+
   const abrirSiTrabajaHoy = useCallback(
     (empleado: Empleado, bloqueDescanso: BloqueAgenda | null | undefined) => {
       if (bloqueDescanso) {
@@ -1551,13 +1595,142 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
         setSiTrabajaHoyConfirm({ empleado, bloque: bloqueDescanso })
         return
       }
+      const horas = calcularHorasSiTrabajaHoy(empleado)
       setSiTrabajaHoyBloqueAEliminarId(null)
       setSiTrabajaHoyEmpleado(empleado)
-      setSiTrabajaHoraInicio((empleado.horarioInicio || "09:00").substring(0, 5))
-      setSiTrabajaHoraFin((empleado.horarioFin || "18:00").substring(0, 5))
+      setSiTrabajaHoraInicio(horas.inicio)
+      setSiTrabajaHoraFin(horas.fin)
     },
-    [usarHorarioSemanalVista],
+    [usarHorarioSemanalVista, calcularHorasSiTrabajaHoy],
   )
+
+  /** "Descanso por horas…": abre Comidas y descansos con la empleada y una franja precargada. */
+  const abrirDescansoPorHoras = useCallback(
+    (empleado: Empleado) => {
+      const horario = getHorarioEfectivoEmpleado(empleado)
+      const baseInicio = (
+        horario.trabaja && horario.horaInicio ? horario.horaInicio : empleado.horarioInicio || "09:00"
+      ).substring(0, 5)
+      const baseFin = (
+        horario.trabaja && horario.horaFin ? horario.horaFin : empleado.horarioFin || "18:00"
+      ).substring(0, 5)
+      const duracionFranjaMin = 60
+      // Punto medio del turno, redondeado a 15 min; se acota para que la franja quepa en el turno.
+      const minInicio = horaToMins(baseInicio)
+      const minFin = horaToMins(baseFin)
+      let minSugerido = Math.round((minInicio + minFin) / 2 / 15) * 15
+      minSugerido = Math.min(minSugerido, minFin - duracionFranjaMin)
+      minSugerido = Math.max(minSugerido, minInicio)
+      const horaInicio = addMinutesToHora("00:00", minSugerido)
+      setNuevoBloque({
+        empleadoId: empleado.id,
+        tipo: "descanso",
+        descansoModo: "franja",
+        horaInicio,
+        horaFin: addMinutesToHora(horaInicio, duracionFranjaMin),
+        duracionFranjaMin,
+        nota: "",
+      })
+      setIsBloquesOpen(true)
+    },
+    [getHorarioEfectivoEmpleado],
+  )
+
+  /** "Cambiar día de descanso…": abre el diálogo pequeño con selector de fecha. */
+  const abrirCambiarDiaDescanso = useCallback(
+    (empleado: Empleado, hoyEsDescanso: boolean) => {
+      const horas = calcularHorasSiTrabajaHoy(empleado)
+      setCambiarDescansoHoraInicio(horas.inicio)
+      setCambiarDescansoHoraFin(horas.fin)
+      setCambiarDescansoFecha("")
+      setCambiarDescansoCitas(null)
+      setCambiarDescansoEmpleado({ empleado, hoyEsDescanso })
+    },
+    [calcularHorasSiTrabajaHoy],
+  )
+
+  // Aviso de citas existentes en la fecha elegida (solo SELECT de conteo).
+  useEffect(() => {
+    if (!cambiarDescansoEmpleado || !cambiarDescansoFecha || cambiarDescansoFecha === fechaDatosAgenda) {
+      setCambiarDescansoCitas(null)
+      return
+    }
+    let cancelled = false
+    const fecha = cambiarDescansoFecha
+    setCambiarDescansoCitas({ fecha, count: null, loading: true })
+    void contarCitasActivasEmpleadoEnFecha(cambiarDescansoEmpleado.empleado.id, fecha).then((count) => {
+      if (!cancelled) setCambiarDescansoCitas({ fecha, count, loading: false })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [cambiarDescansoEmpleado, cambiarDescansoFecha, fechaDatosAgenda])
+
+  const guardarCambioDiaDescanso = useCallback(async () => {
+    if (!cambiarDescansoEmpleado) return
+    const { empleado, hoyEsDescanso } = cambiarDescansoEmpleado
+    if (!cambiarDescansoFecha) {
+      toast.error("Elige la nueva fecha de descanso")
+      return
+    }
+    if (cambiarDescansoFecha === fechaDatosAgenda) {
+      toast.error("La nueva fecha debe ser distinta de hoy")
+      return
+    }
+    if (
+      hoyEsDescanso &&
+      (!cambiarDescansoHoraInicio ||
+        !cambiarDescansoHoraFin ||
+        cambiarDescansoHoraFin <= cambiarDescansoHoraInicio)
+    ) {
+      toast.error("Revisa hora inicio y fin de hoy")
+      return
+    }
+    setGuardandoCambioDescanso(true)
+    let huboCambios = false
+    try {
+      // 1) Hoy era su descanso: pasa a trabajar con las horas indicadas.
+      if (hoyEsDescanso) {
+        const resHoy = await upsertExcepcionHorario({
+          empleadoId: empleado.id,
+          fecha: fechaDatosAgenda,
+          trabaja: true,
+          horaInicio: cambiarDescansoHoraInicio,
+          horaFin: cambiarDescansoHoraFin,
+          nota: excepcionesPorEmpleado[empleado.id]?.nota ?? null,
+        })
+        if (!resHoy.success) {
+          toast.error(resHoy.error || "No se pudo guardar el horario de hoy")
+          return
+        }
+        huboCambios = true
+      }
+      // 2) Nueva fecha de descanso.
+      const resNueva = await upsertExcepcionHorario({
+        empleadoId: empleado.id,
+        fecha: cambiarDescansoFecha,
+        trabaja: false,
+        nota: "Descanso cambiado",
+      })
+      if (!resNueva.success) {
+        toast.error(resNueva.error || "No se pudo guardar el nuevo día de descanso")
+        return
+      }
+      huboCambios = true
+      toast.success("Día de descanso cambiado")
+      setCambiarDescansoEmpleado(null)
+    } finally {
+      setGuardandoCambioDescanso(false)
+      if (huboCambios) setEmpleadosAgendaTick((t) => t + 1)
+    }
+  }, [
+    cambiarDescansoEmpleado,
+    cambiarDescansoFecha,
+    cambiarDescansoHoraInicio,
+    cambiarDescansoHoraFin,
+    fechaDatosAgenda,
+    excepcionesPorEmpleado,
+  ])
 
   const handleGuardarBloqueEditado = async (actualizado: BloqueAgenda) => {
     // map conserva el resto de bloques (y sus notas) intactos
@@ -1996,8 +2169,29 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                         !vacacionEmpleado &&
                         !ausenciaDiaCompleto &&
                         (bloqueDescansoHoy ? usarHorarioSemanalVista : true)
-                      // Admin siempre tiene "Cambiar sucursal"; recepción solo ve el menú si hay "Sí trabaja hoy".
-                      const mostrarMenuNombre = isAdmin || puedeSiTrabajaHoyDesdeNombre
+                      // Descanso semanal con citas: la columna sigue activa (descansoHoy=false) pero
+                      // también debe poder declararse "Sí trabaja hoy" (horas → excepción trabaja=true).
+                      const puedeSiTrabajaHoyEnMenu =
+                        puedeSiTrabajaHoyDesdeNombre || esDescansoSemanalConCitas
+                      // Solo con horario semanal activo; sin vacaciones/ausencia de día completo ni bloque manual de día completo.
+                      const puedeDescansoPorHoras =
+                        usarHorarioSemanalVista &&
+                        !vacacionEmpleado &&
+                        !ausenciaDiaCompleto &&
+                        !descansoHoy
+                      const puedeCambiarDiaDescanso =
+                        usarHorarioSemanalVista &&
+                        !vacacionEmpleado &&
+                        !ausenciaDiaCompleto &&
+                        !bloqueDescansoHoy
+                      // Hoy es su descanso (semanal o por excepción) y no hay bloque manual.
+                      const hoyEsDescansoSemanal = !horarioEfectivo.trabaja
+                      // Admin siempre tiene "Cambiar sucursal"; recepción solo ve el menú si hay alguna acción propia.
+                      const mostrarMenuNombre =
+                        isAdmin ||
+                        puedeSiTrabajaHoyEnMenu ||
+                        puedeDescansoPorHoras ||
+                        puedeCambiarDiaDescanso
                       const notaDescansoAuto = excepcionHoy && !excepcionHoy.trabaja
                         ? excepcionHoy.nota
                         : null
@@ -2100,12 +2294,26 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
                                 </button>
                               </DropdownMenuTrigger>
                               <DropdownMenuContent align="start" className="z-[200]">
-                                {puedeSiTrabajaHoyDesdeNombre && (
+                                {puedeSiTrabajaHoyEnMenu && (
                                   <DropdownMenuItem
                                     onSelect={() => abrirSiTrabajaHoy(empleado, bloqueDescansoHoy)}
                                   >
                                     <CheckCircle className="mr-2 h-4 w-4" />
                                     Sí trabaja hoy
+                                  </DropdownMenuItem>
+                                )}
+                                {puedeDescansoPorHoras && (
+                                  <DropdownMenuItem onSelect={() => abrirDescansoPorHoras(empleado)}>
+                                    <BedDouble className="mr-2 h-4 w-4" />
+                                    Descanso por horas…
+                                  </DropdownMenuItem>
+                                )}
+                                {puedeCambiarDiaDescanso && (
+                                  <DropdownMenuItem
+                                    onSelect={() => abrirCambiarDiaDescanso(empleado, hoyEsDescansoSemanal)}
+                                  >
+                                    <CalendarIcon className="mr-2 h-4 w-4" />
+                                    Cambiar día de descanso…
                                   </DropdownMenuItem>
                                 )}
                                 {isAdmin && (
@@ -3553,6 +3761,113 @@ export function AgendaKanbanView({ selectedDate, onDateChange, selectedSucursal:
               }}
             >
               {guardandoSiTrabaja ? (
+                <>
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Guardando...
+                </>
+              ) : (
+                "Guardar"
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={!!cambiarDescansoEmpleado}
+        onOpenChange={(open) => {
+          if (!open && !guardandoCambioDescanso) setCambiarDescansoEmpleado(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Cambiar día de descanso</DialogTitle>
+            <DialogDescription>
+              {cambiarDescansoEmpleado
+                ? `Elige la nueva fecha de descanso de ${cambiarDescansoEmpleado.empleado.nombre} ${cambiarDescansoEmpleado.empleado.apellido}.`
+                : ""}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            <div className="space-y-2">
+              <Label htmlFor="cambiar-descanso-fecha">Nueva fecha de descanso</Label>
+              <Input
+                id="cambiar-descanso-fecha"
+                type="date"
+                value={cambiarDescansoFecha}
+                onChange={(e) => setCambiarDescansoFecha(e.target.value)}
+              />
+              {cambiarDescansoFecha && cambiarDescansoFecha === fechaDatosAgenda && (
+                <p className="text-xs text-destructive">La nueva fecha debe ser distinta de hoy.</p>
+              )}
+              {cambiarDescansoCitas &&
+                cambiarDescansoCitas.fecha === cambiarDescansoFecha &&
+                (cambiarDescansoCitas.loading ? (
+                  <p className="text-xs text-muted-foreground">Revisando citas de esa fecha…</p>
+                ) : cambiarDescansoCitas.count === null ? (
+                  <p className="text-xs text-muted-foreground">
+                    No se pudieron consultar las citas de esa fecha.
+                  </p>
+                ) : cambiarDescansoCitas.count > 0 ? (
+                  <p className="flex items-start gap-1.5 rounded-md border border-orange-200 bg-orange-50 px-2 py-1.5 text-xs text-orange-700 dark:border-orange-900 dark:bg-orange-950/30 dark:text-orange-300">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Esa fecha ya tiene {cambiarDescansoCitas.count}{" "}
+                      {cambiarDescansoCitas.count === 1 ? "cita" : "citas"} de esta empleada. No se
+                      cancelan ni se mueven; tendrás que reubicarlas.
+                    </span>
+                  </p>
+                ) : (
+                  <p className="text-xs text-muted-foreground">Esa fecha no tiene citas de esta empleada.</p>
+                ))}
+            </div>
+            {cambiarDescansoEmpleado?.hoyEsDescanso && (
+              <div className="space-y-2 border-t pt-3">
+                <p className="text-xs text-muted-foreground">
+                  Hoy era su descanso: trabajará hoy en este horario.
+                </p>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-2">
+                    <Label htmlFor="cambiar-descanso-inicio">Hora inicio (hoy)</Label>
+                    <Input
+                      id="cambiar-descanso-inicio"
+                      type="time"
+                      value={cambiarDescansoHoraInicio}
+                      onChange={(e) => setCambiarDescansoHoraInicio(e.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="cambiar-descanso-fin">Hora fin (hoy)</Label>
+                    <Input
+                      id="cambiar-descanso-fin"
+                      type="time"
+                      value={cambiarDescansoHoraFin}
+                      onChange={(e) => setCambiarDescansoHoraFin(e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={guardandoCambioDescanso}
+              onClick={() => setCambiarDescansoEmpleado(null)}
+            >
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              disabled={
+                guardandoCambioDescanso ||
+                !cambiarDescansoFecha ||
+                cambiarDescansoFecha === fechaDatosAgenda
+              }
+              onClick={() => void guardarCambioDiaDescanso()}
+            >
+              {guardandoCambioDescanso ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                   Guardando...

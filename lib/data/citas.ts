@@ -408,6 +408,32 @@ export async function getCitasByEmpleadoAndDateFromDB(empleadoId: string, fecha:
   }
 }
 
+/**
+ * Cuenta las citas no canceladas de una empleada en una fecha (cualquier sucursal).
+ * Solo SELECT de conteo (head). Devuelve null si la consulta falla.
+ */
+export async function contarCitasActivasEmpleadoEnFecha(
+  empleadoId: string,
+  fecha: string,
+): Promise<number | null> {
+  try {
+    const { count, error } = await supabase
+      .from('citas')
+      .select('id', { count: 'exact', head: true })
+      .eq('empleado_id', empleadoId)
+      .eq('fecha', fecha)
+      .neq('estado', 'cancelada')
+    if (error) {
+      console.error('Error contando citas:', error)
+      return null
+    }
+    return count ?? 0
+  } catch (error) {
+    console.error('Error inesperado contando citas:', error)
+    return null
+  }
+}
+
 // Obtener citas por cliente desde Supabase
 export async function getCitasByClienteIdFromDB(clienteId: string): Promise<Cita[]> {
   try {
