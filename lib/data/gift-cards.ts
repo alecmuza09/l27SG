@@ -1,5 +1,5 @@
 import type { GiftCard, GiftCardTransaccion } from "@/lib/types/gift-cards"
-import { registrarPagoEmisionGiftCard } from "@/lib/data/pagos"
+import { registrarPagoEmisionGiftCard, registrarPagoRecargaGiftCard } from "@/lib/data/pagos"
 import { supabase } from '@/lib/supabase/client'
 import {
   analizarFolioTiendaEnLinea,
@@ -859,18 +859,25 @@ export async function canjearGiftCard(
   }
 }
 
-/** Recarga saldo a una gift card */
+/** Recarga saldo a una gift card y registra el cobro en `pagos` (salvo cortesía). */
 export async function recargarGiftCard(
   giftCardId: string,
   monto: number,
   notas?: string,
   empleadoId?: string | null,
-  sucursalId?: string | null
-): Promise<{ success: boolean; saldoNuevo?: number; error?: string }> {
+  sucursalId?: string | null,
+  metodoPago?: string | null,
+): Promise<{
+  success: boolean
+  saldoNuevo?: number
+  error?: string
+  advertenciaPago?: string
+  pagoOmitido?: boolean
+}> {
   try {
     const { data: gc, error: fetchError } = await supabase
       .from('gift_cards')
-      .select('saldo_actual, estado')
+      .select('saldo_actual, estado, codigo, cliente_id')
       .eq('id', giftCardId)
       .single()
 
@@ -882,6 +889,7 @@ export async function recargarGiftCard(
     const saldoAnterior = Number(gc.saldo_actual)
     const saldoNuevo = saldoAnterior + monto
     const nuevoEstado = gc.estado === 'agotada' ? 'activa' : gc.estado
+    const hoy = fechaLocal()
 
     const { error } = await supabase
       .from('gift_cards')
@@ -890,19 +898,52 @@ export async function recargarGiftCard(
 
     if (error) return { success: false, error: error.message }
 
+    let pagoId: string | null = null
+    let advertenciaPago: string | undefined
+    let pagoOmitido = false
+
+    if (!sucursalId) {
+      advertenciaPago = 'No se registró el cobro: falta la sucursal'
+    } else {
+      const pagoRes = await registrarPagoRecargaGiftCard({
+        giftCardId,
+        codigo: String(gc.codigo ?? ''),
+        monto,
+        sucursalId,
+        clienteId: (gc.cliente_id as string | null) ?? null,
+        empleadoId: empleadoId ?? null,
+        metodoPagoRaw: metodoPago ?? null,
+        fecha: hoy,
+      })
+      if (pagoRes.skipped) {
+        pagoOmitido = true
+      } else if (!pagoRes.success) {
+        console.error('[recargarGiftCard] Cobro no registrado en pagos:', pagoRes.error)
+        advertenciaPago = pagoRes.error ?? 'No se registró el cobro en caja'
+      } else {
+        pagoId = pagoRes.pagoId ?? null
+      }
+    }
+
+    const notasBase = notas || 'Recarga de saldo'
+    const notasFinales = metodoPago ? `${notasBase} · Pago: ${metodoPago}` : notasBase
+
     await supabase.from('gift_card_transacciones').insert({
       gift_card_id: giftCardId,
       tipo: 'recarga',
       monto,
       saldo_anterior: saldoAnterior,
       saldo_nuevo: saldoNuevo,
+      venta_id: pagoId,
       empleado_id: empleadoId || null,
       sucursal_id: sucursalId || null,
-      fecha: fechaLocal(),
-      notas: notas || 'Recarga de saldo',
+      fecha: hoy,
+      notas: notasFinales,
     })
 
-    return { success: true, saldoNuevo }
+    return advertenciaPago
+      ? { success: true, saldoNuevo, advertenciaPago, pagoOmitido }
+      : { success: true, saldoNuevo, pagoOmitido }
   } catch (err: any) {
     return { success: false, error: err.message || 'Error inesperado' }
   }

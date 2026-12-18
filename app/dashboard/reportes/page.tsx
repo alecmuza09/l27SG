@@ -27,7 +27,7 @@ import {
 } from "@/components/ui/table"
 import {
   getPagosFromDB, getPagosKpiStatsFromDB, distribuirMontoPago, totalizarVentasSaldoGiftCards,
-  esVentaSaldoGiftCard, etiquetaMetodosPago, cuentaEnTotales, type Pago, type PagosKpiStats,
+  esCobroSaldoGiftCard, etiquetaMetodosPago, cuentaEnTotales, type Pago, type PagosKpiStats,
 } from "@/lib/data/pagos"
 import {
   getServiciosPopulares,
@@ -828,7 +828,7 @@ function calcularVentasGiftCardsPdf(
 ): GiftCardVentaPdfRow[] {
   const sucMap = new Map(sucursales.map(s => [s.id, s.nombre]))
   return pagos
-    .filter(esVentaSaldoGiftCard)
+    .filter(esCobroSaldoGiftCard)
     .map(p => ({
       codigo: extraerCodigoGiftCardPago(p),
       cliente: p.clienteNombre || "Sin cliente",

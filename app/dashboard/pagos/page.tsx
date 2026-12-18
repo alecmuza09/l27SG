@@ -22,8 +22,10 @@ import {
   etiquetaMetodosPago,
   debePersistirMetodoMixtoEfectivoTarjeta,
   esReferenciaEmisionGiftCard,
+  esReferenciaRecargaGiftCard,
   sincronizarPagosEmisionGiftCardsFaltantes,
   esVentaSaldoGiftCard,
+  esRecargaSaldoGiftCard,
   aplicarReglasVentasSaldoGcEnLineaEnPagos,
   metodoPagoAParaEdicionUI,
   normalizarMetodoYMontosPago,
@@ -112,7 +114,12 @@ const esPagoGarantia = (p: Pick<Pago, "descuentoCodigo">) =>
 
 /** Uso de saldo GC en cobro (método de pago o descuento), sin venta de tarjeta nueva ni VIP Pass. */
 const esPagoGiftCardCobrada = (p: Pago) => {
-  if (esReferenciaEmisionGiftCard(p.referencia) || esVentaSaldoGiftCard(p)) return false
+  if (
+    esReferenciaEmisionGiftCard(p.referencia) ||
+    esVentaSaldoGiftCard(p) ||
+    esReferenciaRecargaGiftCard(p.referencia) ||
+    esRecargaSaldoGiftCard(p)
+  ) return false
   if (p.descuentoTipo === "vip_pass") return false
   return !!(p.giftCardCodigo || p.descuentoTipo === "gift_card")
 }
@@ -1337,7 +1344,7 @@ export default function PagosPage() {
                   <CreditCard className="h-10 w-10 mb-3 opacity-30" />
                   <p className="text-sm font-medium text-center">Sin cobros registrados para esta fecha y sucursal</p>
                   <p className="text-xs mt-2 text-center max-w-md">
-                    Las <strong>ventas de gift card</strong> aparecen aquí (pestaña <strong>Cobros</strong>), no en «Servicios por cobrar».
+                    Las <strong>ventas y recargas de gift card</strong> aparecen aquí (pestaña <strong>Cobros</strong>), no en «Servicios por cobrar».
                     Si la tarjeta se vendió <strong>antes</strong> de activar el registro automático, usa en el panel izquierdo{" "}
                     <strong>Registrar cobros GC faltantes</strong> y luego elige la <strong>fecha de emisión</strong> de la tarjeta en el calendario.
                   </p>
@@ -1385,6 +1392,11 @@ export default function PagosPage() {
                             {esVentaSaldoGiftCard(pago) && !pago.ventaSaldoGcEnLinea && (
                               <Badge variant="outline" className="text-[10px] shrink-0 px-1 py-0 border-violet-300 text-violet-800 bg-violet-50">
                                 Venta saldo
+                              </Badge>
+                            )}
+                            {esRecargaSaldoGiftCard(pago) && (
+                              <Badge variant="outline" className="text-[10px] shrink-0 px-1 py-0 border-emerald-300 text-emerald-800 bg-emerald-50">
+                                Recarga saldo
                               </Badge>
                             )}
                           </div>

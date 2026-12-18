@@ -635,8 +635,15 @@ export async function getPagosFromDB(
 /** Prefijo en `pagos.referencia` para cobros por venta/emisión de gift card. */
 export const REFERENCIA_EMISION_GIFT_CARD_PREFIX = 'giftcard_emision:' as const
 
+/** Prefijo en `pagos.referencia` para cobros por recarga de saldo de gift card. */
+export const REFERENCIA_RECARGA_GIFT_CARD_PREFIX = 'giftcard_recarga:' as const
+
 export function esReferenciaEmisionGiftCard(referencia?: string | null): boolean {
   return (referencia ?? '').toLowerCase().startsWith(REFERENCIA_EMISION_GIFT_CARD_PREFIX)
+}
+
+export function esReferenciaRecargaGiftCard(referencia?: string | null): boolean {
+  return (referencia ?? '').toLowerCase().startsWith(REFERENCIA_RECARGA_GIFT_CARD_PREFIX)
 }
 
 /** Cobro en `pagos` por venta de saldo inicial al emitir una gift card (no es uso de GC como medio de pago). */
@@ -644,12 +651,29 @@ export function esVentaSaldoGiftCard(p: Pick<Pago, 'estado' | 'referencia'>): bo
   return p.estado === 'completado' && esReferenciaEmisionGiftCard(p.referencia)
 }
 
+/** Cobro en `pagos` por recarga de saldo de una gift card existente. */
+export function esRecargaSaldoGiftCard(p: Pick<Pago, 'estado' | 'referencia'>): boolean {
+  return p.estado === 'completado' && esReferenciaRecargaGiftCard(p.referencia)
+}
+
+/** Venta inicial o recarga de saldo de gift card (ingreso por vender saldo, no uso de GC). */
+export function esCobroSaldoGiftCard(p: Pick<Pago, 'estado' | 'referencia'>): boolean {
+  return esVentaSaldoGiftCard(p) || esRecargaSaldoGiftCard(p)
+}
+
 export function totalizarVentasSaldoGiftCards(pagos: Pago[]): { monto: number; transacciones: number } {
-  const lista = pagos.filter(esVentaSaldoGiftCard)
+  const lista = pagos.filter(esCobroSaldoGiftCard)
   return {
     monto: lista.reduce((s, p) => s + p.monto, 0),
     transacciones: lista.length,
   }
+}
+
+function nuevoIdReferenciaRecargaGiftCard(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 }
 
 /** Extrae el id de `gift_cards` de una `referencia` tipo `giftcard_emision:<id>`. */
@@ -825,6 +849,89 @@ export async function registrarPagoEmisionGiftCard(params: {
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Error inesperado'
     console.error('registrarPagoEmisionGiftCard:', err)
+    return { success: false, error: msg }
+  }
+}
+
+/**
+ * Registra el cobro de una recarga de saldo de gift card en `pagos` (caja / Cobros).
+ * Cortesía o monto ≤ 0 no generan fila de pago.
+ * Siempre suma al total del día: el cobro ocurre en mostrador, aunque la tarjeta
+ * original se haya vendido en tienda en línea.
+ */
+export async function registrarPagoRecargaGiftCard(params: {
+  giftCardId: string
+  codigo: string
+  monto: number
+  sucursalId: string
+  clienteId?: string | null
+  empleadoId?: string | null
+  metodoPagoRaw?: string | null
+  fecha: string
+  hora?: string
+}): Promise<{ success: boolean; skipped?: boolean; pagoId?: string; error?: string }> {
+  try {
+    const monto = Math.round((Number(params.monto) || 0) * 100) / 100
+    const rawNorm = textoMetodoPagoNormalizado(params.metodoPagoRaw)
+    if (rawNorm === 'cortesia' || monto <= 0) {
+      return { success: true, skipped: true }
+    }
+
+    let metodoPago: 'efectivo' | 'tarjeta' | 'transferencia' | 'otro' = 'otro'
+    let montoEfectivo = 0
+    let montoTarjeta = 0
+
+    if (rawNorm === 'efectivo') {
+      metodoPago = 'efectivo'
+      montoEfectivo = monto
+    } else if (rawNorm === 'tarjeta') {
+      metodoPago = 'tarjeta'
+      montoTarjeta = monto
+    } else if (rawNorm === 'transferencia' || rawNorm.includes('transfer')) {
+      metodoPago = 'transferencia'
+    } else {
+      metodoPago = 'otro'
+    }
+
+    const hora = params.hora ?? new Date().toTimeString().slice(0, 8)
+    const tituloServicio = `Recarga saldo gift card · ${params.codigo}`
+    const notasServicio = `Recarga de saldo gift card · ${params.codigo} · $${monto.toFixed(2)} MXN`
+    const referencia = `${REFERENCIA_RECARGA_GIFT_CARD_PREFIX}${params.giftCardId}:${nuevoIdReferenciaRecargaGiftCard()}`
+
+    const { data: pagoData, error: pagoError } = await (supabase as any)
+      .from('pagos')
+      .insert({
+        cita_id: null,
+        cliente_id: params.clienteId ?? null,
+        empleado_id: params.empleadoId ?? null,
+        sucursal_id: params.sucursalId,
+        monto,
+        metodo_pago: metodoPago,
+        estado: 'completado',
+        fecha: params.fecha,
+        hora,
+        servicios: [tituloServicio],
+        notas: notasServicio,
+        referencia,
+        subtotal: monto,
+        descuento_monto: 0,
+        propina: 0,
+        monto_efectivo: montoEfectivo,
+        monto_tarjeta: montoTarjeta,
+        excluir_de_totales: false,
+      })
+      .select('id')
+      .single()
+
+    if (pagoError) {
+      console.error('Error registrando pago por recarga gift card:', pagoError)
+      return { success: false, error: pagoError.message }
+    }
+
+    return { success: true, pagoId: pagoData?.id as string | undefined }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Error inesperado'
+    console.error('registrarPagoRecargaGiftCard:', err)
     return { success: false, error: msg }
   }
 }

@@ -262,6 +262,9 @@ export default function GiftCardsPage() {
   // ── Formulario Recargar ────────────────────────────────────────────────
   const [rechargeMonto, setRechargeMonto] = useState("")
   const [rechargeNotas, setRechargeNotas] = useState("")
+  const [rechargeSucursalId, setRechargeSucursalId] = useState("")
+  const [rechargeMetodoPago, setRechargeMetodoPago] = useState("")
+  const [rechargeMetodoPagoOtro, setRechargeMetodoPagoOtro] = useState("")
 
   // ── Consulta rápida por código ─────────────────────────────────────────
   const [consultaCodigo, setConsultaCodigo] = useState("")
@@ -749,20 +752,68 @@ export default function GiftCardsPage() {
     await abrirHistorial(cardId)
   }
 
+  const abrirDialogoRecarga = (card: GiftCard) => {
+    setSelectedCard(card)
+    setRechargeMonto("")
+    setRechargeNotas("")
+    setRechargeMetodoPago("")
+    setRechargeMetodoPagoOtro("")
+    setRechargeSucursalId(currentUser?.sucursalId ?? card.sucursalId ?? "")
+    setIsRechargeOpen(true)
+  }
+
+  const resetFormularioRecarga = () => {
+    setRechargeMonto("")
+    setRechargeNotas("")
+    setRechargeSucursalId("")
+    setRechargeMetodoPago("")
+    setRechargeMetodoPagoOtro("")
+  }
+
   const handleRecargar = async () => {
     if (!selectedCard || !rechargeMonto) return
     const monto = parseFloat(rechargeMonto)
     if (monto <= 0) return
+    if (!rechargeMetodoPago) {
+      toast.error("Selecciona el método de pago")
+      return
+    }
+    if (rechargeMetodoPago === "otro" && !rechargeMetodoPagoOtro.trim()) {
+      toast.error("Especifica el método de pago")
+      return
+    }
+    if (!rechargeSucursalId) {
+      toast.error("Selecciona la sucursal")
+      return
+    }
+    const metodoPagoFinal =
+      rechargeMetodoPago === "otro" ? rechargeMetodoPagoOtro.trim() : rechargeMetodoPago
     setIsSubmitting(true)
     const cardId = selectedCard.id
     const cardCodigo = selectedCard.codigo
-    const sucursalIdRecarga = currentUser?.sucursalId ?? selectedCard?.sucursalId ?? null
-    const res = await recargarGiftCard(cardId, monto, rechargeNotas || undefined, null, sucursalIdRecarga)
+    const res = await recargarGiftCard(
+      cardId,
+      monto,
+      rechargeNotas || undefined,
+      null,
+      rechargeSucursalId,
+      metodoPagoFinal,
+    )
     setIsSubmitting(false)
     if (!res.success) { toast.error(`Error: ${res.error}`); return }
-    toast.success(`Recargados ${fmtMXN(monto)}. Nuevo saldo: ${fmtMXN(res.saldoNuevo ?? 0)}`)
+    if (res.pagoOmitido || res.advertenciaPago) {
+      toast.success(`Recargados ${fmtMXN(monto)}. Nuevo saldo: ${fmtMXN(res.saldoNuevo ?? 0)}`)
+    } else {
+      toast.success(
+        `Recargados ${fmtMXN(monto)}. Nuevo saldo: ${fmtMXN(res.saldoNuevo ?? 0)}. El cobro quedó registrado en Pagos → Cobros.`,
+      )
+    }
+    if (res.advertenciaPago) {
+      toast.warning(`Saldo recargado, pero hubo un problema al registrar el cobro en caja: ${res.advertenciaPago}`)
+    }
     if (lovableResult?.giftcard?.folio === cardCodigo) notificarCanjeALovable(cardCodigo)
-    setRechargeMonto(""); setRechargeNotas(""); setIsRechargeOpen(false)
+    resetFormularioRecarga()
+    setIsRechargeOpen(false)
     await reload()
     await abrirHistorial(cardId)
   }
@@ -1276,7 +1327,7 @@ export default function GiftCardsPage() {
                       size="sm"
                       className="bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5 flex-1 sm:flex-none"
                       disabled={consultaCard.estado === 'cancelada' || consultaCard.estado === 'expirada'}
-                      onClick={() => { setSelectedCard(consultaCard); setRechargeMonto(""); setRechargeNotas(""); setIsRechargeOpen(true) }}
+                      onClick={() => abrirDialogoRecarga(consultaCard)}
                     >
                       <ArrowUpCircle className="h-4 w-4" /> Agregar saldo
                     </Button>
@@ -1436,7 +1487,7 @@ export default function GiftCardsPage() {
                                 <ArrowDownCircle className="mr-2 h-4 w-4" />
                                 Canjear saldo
                               </DropdownMenuItem>
-                              <DropdownMenuItem onClick={() => { setSelectedCard(card); setIsRechargeOpen(true) }}>
+                              <DropdownMenuItem onClick={() => abrirDialogoRecarga(card)}>
                                 <ArrowUpCircle className="mr-2 h-4 w-4" />
                                 Recargar saldo
                               </DropdownMenuItem>
@@ -1446,7 +1497,7 @@ export default function GiftCardsPage() {
                           {card.estado === "agotada" && isAdmin && (
                             <>
                               <DropdownMenuSeparator />
-                              <DropdownMenuItem onClick={() => { setSelectedCard(card); setIsRechargeOpen(true) }}>
+                              <DropdownMenuItem onClick={() => abrirDialogoRecarga(card)}>
                                 <ArrowUpCircle className="mr-2 h-4 w-4" />
                                 Recargar saldo
                               </DropdownMenuItem>
@@ -1986,7 +2037,13 @@ export default function GiftCardsPage() {
       </Dialog>
 
       {/* Recargar */}
-      <Dialog open={isRechargeOpen} onOpenChange={setIsRechargeOpen}>
+      <Dialog
+        open={isRechargeOpen}
+        onOpenChange={(open) => {
+          setIsRechargeOpen(open)
+          if (!open) resetFormularioRecarga()
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Recargar Saldo</DialogTitle>
@@ -2011,6 +2068,61 @@ export default function GiftCardsPage() {
               </div>
             </div>
             <div className="grid gap-2">
+              <Label>Método de Pago *</Label>
+              <div className="grid grid-cols-2 gap-2">
+                {[
+                  { value: "efectivo", label: "Efectivo" },
+                  { value: "tarjeta", label: "Tarjeta" },
+                  { value: "cortesia", label: "Cortesía" },
+                  { value: "otro", label: "Otro" },
+                ].map((op) => (
+                  <button
+                    key={op.value}
+                    type="button"
+                    onClick={() => {
+                      setRechargeMetodoPago(op.value)
+                      if (op.value !== "otro") setRechargeMetodoPagoOtro("")
+                    }}
+                    className={cn(
+                      "rounded-md border px-3 py-2 text-sm font-medium transition-colors",
+                      rechargeMetodoPago === op.value
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-border bg-background hover:bg-accent",
+                    )}
+                  >
+                    {op.label}
+                  </button>
+                ))}
+              </div>
+              {rechargeMetodoPago === "otro" && (
+                <Input
+                  placeholder="Especifica el método de pago..."
+                  value={rechargeMetodoPagoOtro}
+                  onChange={(e) => setRechargeMetodoPagoOtro(e.target.value)}
+                  className="mt-1"
+                  autoFocus
+                />
+              )}
+              {!rechargeMetodoPago && (
+                <p className="text-xs text-muted-foreground">
+                  Cómo te pagó el cliente en esta sucursal.
+                </p>
+              )}
+            </div>
+            <div className="grid gap-2">
+              <Label>Sucursal *</Label>
+              <Select value={rechargeSucursalId} onValueChange={setRechargeSucursalId}>
+                <SelectTrigger>
+                  <SelectValue placeholder="Seleccionar sucursal" />
+                </SelectTrigger>
+                <SelectContent>
+                  {sucursales.map((s) => (
+                    <SelectItem key={s.id} value={s.id}>{s.nombre}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid gap-2">
               <Label>Notas (Opcional)</Label>
               <Textarea
                 placeholder="Motivo de la recarga..."
@@ -2024,7 +2136,14 @@ export default function GiftCardsPage() {
             <Button variant="outline" onClick={() => setIsRechargeOpen(false)} disabled={isSubmitting}>Cancelar</Button>
             <Button
               onClick={handleRecargar}
-              disabled={isSubmitting || !rechargeMonto || parseFloat(rechargeMonto) <= 0}
+              disabled={
+                isSubmitting ||
+                !rechargeMonto ||
+                parseFloat(rechargeMonto) <= 0 ||
+                !rechargeSucursalId ||
+                !rechargeMetodoPago ||
+                (rechargeMetodoPago === "otro" && !rechargeMetodoPagoOtro.trim())
+              }
             >
               {isSubmitting ? <><Loader2 className="h-4 w-4 mr-2 animate-spin" />Recargando...</> : <><ArrowUpCircle className="h-4 w-4 mr-2" />Recargar</>}
             </Button>
@@ -2329,9 +2448,7 @@ export default function GiftCardsPage() {
                       className="h-8 gap-1.5 border-emerald-300 text-emerald-700 hover:bg-emerald-50"
                       onClick={() => {
                         setIsViewOpen(false)
-                        setRechargeMonto("")
-                        setRechargeNotas("")
-                        setIsRechargeOpen(true)
+                        abrirDialogoRecarga(selectedCard)
                       }}
                     >
                       <ArrowUpCircle className="h-3.5 w-3.5" /> Agregar
