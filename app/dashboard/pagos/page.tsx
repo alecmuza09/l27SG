@@ -165,17 +165,116 @@ function readStoredSucursalId(fallback: string, allowedIds: string[], isAdmin: b
 
 // ─── StatRow helper ──────────────────────────────────────────────────────────
 function StatRow({
-  label, value, highlight = false,
-}: { label: string; value: string; highlight?: boolean }) {
-  return (
-    <div className={cn(
-      "flex justify-between items-center py-1.5 px-2 rounded text-xs",
-      highlight ? "bg-amber-50 font-semibold text-amber-900" : "text-muted-foreground",
-    )}>
+  label, value, highlight = false, onClick, active = false,
+}: { label: string; value: string; highlight?: boolean; onClick?: () => void; active?: boolean }) {
+  const className = cn(
+    "flex justify-between items-center py-1.5 px-2 rounded text-xs",
+    highlight ? "bg-amber-50 font-semibold text-amber-900" : "text-muted-foreground",
+    onClick && "w-full text-left cursor-pointer border-0 transition-colors hover:bg-black/[0.04]",
+    onClick && !highlight && "bg-transparent",
+    onClick && highlight && "hover:bg-amber-100/80",
+    onClick && active && (highlight
+      ? "ring-1 ring-amber-500 bg-amber-100"
+      : "ring-1 ring-foreground/25 bg-muted/70"),
+  )
+  const content = (
+    <>
       <span>{label}</span>
       <span className={highlight ? "text-amber-800 font-bold" : "font-medium text-foreground"}>{value}</span>
+    </>
+  )
+  if (onClick) {
+    return (
+      <button type="button" onClick={onClick} aria-pressed={active} className={className}>
+        {content}
+      </button>
+    )
+  }
+  return (
+    <div className={className}>
+      {content}
     </div>
   )
+}
+
+type FiltroResumen =
+  | "serviciosTarjeta"
+  | "serviciosEfectivo"
+  | "transferencias"
+  | "vipPass"
+  | "giftCard"
+  | "otros"
+  | "propinas"
+  | "descuentos"
+  | "totalEfectivo"
+  | "totalTarjeta"
+  | "totalTransferencia"
+
+const ETIQUETA_FILTRO_RESUMEN: Record<FiltroResumen, string> = {
+  serviciosTarjeta: "Servicios — Tarjeta",
+  serviciosEfectivo: "Servicios — Efectivo",
+  transferencias: "Transferencias",
+  vipPass: "VIP Pass",
+  giftCard: "Gift Card (informativo)",
+  otros: "Otros medios / mixto",
+  propinas: "Propinas",
+  descuentos: "Descuentos",
+  totalEfectivo: "Total Efectivo",
+  totalTarjeta: "Total Tarjeta",
+  totalTransferencia: "Total Transferencia",
+}
+
+function pagoCoincideFiltroResumen(p: Pago, filtro: FiltroResumen): boolean {
+  if (!pagoIngresaEnTotalResumenDia(p)) return false
+  const d = distribuirMontoPago(p)
+  switch (filtro) {
+    case "serviciosTarjeta":
+    case "totalTarjeta":
+      return d.tarjeta > 0.009
+    case "serviciosEfectivo":
+    case "totalEfectivo":
+      return d.efectivo > 0.009
+    case "transferencias":
+    case "totalTransferencia":
+      return d.transferencia > 0.009
+    case "vipPass":
+      return d.otro > 0.009 && p.descuentoTipo === "vip_pass"
+    case "giftCard":
+      return d.otro > 0.009 && p.descuentoTipo !== "vip_pass" && p.descuentoTipo !== "cortesia" && !!p.giftCardCodigo
+    case "otros":
+      return d.otro > 0.009 && p.descuentoTipo !== "vip_pass" && p.descuentoTipo !== "cortesia" && !p.giftCardCodigo
+    case "propinas":
+      return (p.propina ?? 0) > 0
+    case "descuentos":
+      return (p.descuentoMonto ?? 0) > 0
+  }
+}
+
+function aporteFiltroResumen(p: Pago, filtro: FiltroResumen): number {
+  const d = distribuirMontoPago(p)
+  switch (filtro) {
+    case "serviciosTarjeta":
+    case "totalTarjeta":
+      return d.tarjeta
+    case "serviciosEfectivo":
+    case "totalEfectivo":
+      return d.efectivo
+    case "transferencias":
+    case "totalTransferencia":
+      return d.transferencia
+    case "vipPass":
+    case "giftCard":
+    case "otros":
+      return d.otro
+    case "propinas":
+      return p.propina ?? 0
+    case "descuentos":
+      return p.descuentoMonto ?? 0
+  }
+}
+
+function montoFilaClicable(n: number): boolean {
+  return Math.abs(n) > 0.009
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -236,6 +335,8 @@ export default function PagosPage() {
   const [isDeletingGasto, setIsDeletingGasto]   = useState(false)
   const [busqueda, setBusqueda]                 = useState("")
   const [tipoFiltroCobros, setTipoFiltroCobros] = useState<"todos" | "cortesia" | "garantia">("todos")
+  const [filtroResumen, setFiltroResumen]       = useState<FiltroResumen | null>(null)
+  const [tabPrincipal, setTabPrincipal]         = useState("pendientes")
   const [busquedaCitas, setBusquedaCitas]       = useState("")
   const [citaDetalle, setCitaDetalle]           = useState<Cita | null>(null)
   const [editandoCita, setEditandoCita]         = useState(false)
@@ -349,6 +450,10 @@ export default function PagosPage() {
   }, [sucursalId])
 
   useEffect(() => {
+    setFiltroResumen(null)
+  }, [fecha, sucursalId])
+
+  useEffect(() => {
     if (!sucursalId || sucursalId === "todas") {
       setEmpleadasSucursal([])
       return
@@ -381,6 +486,10 @@ export default function PagosPage() {
       return true
     })
     .filter(p => {
+      if (!filtroResumen) return true
+      return pagoCoincideFiltroResumen(p, filtroResumen)
+    })
+    .filter(p => {
       if (!qBusquedaPagos) return true
       const enCliente = p.clienteNombre.toLowerCase().includes(qBusquedaPagos)
       const enEmp = (p.empleadoNombre ?? "").toLowerCase().includes(qBusquedaPagos)
@@ -388,6 +497,27 @@ export default function PagosPage() {
       const enRef = (p.referencia ?? "").toLowerCase().includes(qBusquedaPagos)
       return enCliente || enEmp || enServ || enRef
     })
+
+  const sumaFiltroResumen = filtroResumen
+    ? pagosFiltrados.reduce((s, p) => s + aporteFiltroResumen(p, filtroResumen), 0)
+    : 0
+
+  const activarOQuitarFiltroResumen = (filtro: FiltroResumen) => {
+    const activando = filtroResumen !== filtro
+    setFiltroResumen(activando ? filtro : null)
+    if (activando) {
+      setTabPrincipal("cobros")
+      setTipoFiltroCobros("todos")
+    }
+  }
+
+  const quitarFiltroResumen = () => setFiltroResumen(null)
+
+  const clicTotalResumen = () => {
+    setFiltroResumen(null)
+    setTabPrincipal("cobros")
+    setTipoFiltroCobros("todos")
+  }
 
   let totalEfectivo = 0
   let totalTarjeta = 0
@@ -1036,31 +1166,98 @@ export default function PagosPage() {
             Resumen del día
           </p>
 
-          <StatRow label="Servicios — Tarjeta" value={fmtMXN(totalTarjeta)} />
-          <StatRow label="Servicios — Efectivo" value={fmtMXN(totalEfectivo)} />
-          <StatRow label="Transferencias" value={fmtMXN(totalTransf)} />
+          <StatRow
+            label="Servicios — Tarjeta"
+            value={fmtMXN(totalTarjeta)}
+            onClick={montoFilaClicable(totalTarjeta) ? () => activarOQuitarFiltroResumen("serviciosTarjeta") : undefined}
+            active={filtroResumen === "serviciosTarjeta"}
+          />
+          <StatRow
+            label="Servicios — Efectivo"
+            value={fmtMXN(totalEfectivo)}
+            onClick={montoFilaClicable(totalEfectivo) ? () => activarOQuitarFiltroResumen("serviciosEfectivo") : undefined}
+            active={filtroResumen === "serviciosEfectivo"}
+          />
+          <StatRow
+            label="Transferencias"
+            value={fmtMXN(totalTransf)}
+            onClick={montoFilaClicable(totalTransf) ? () => activarOQuitarFiltroResumen("transferencias") : undefined}
+            active={filtroResumen === "transferencias"}
+          />
           {totalVipPass > 0 && (
-            <StatRow label="VIP Pass" value={fmtMXN(totalVipPass)} />
+            <StatRow
+              label="VIP Pass"
+              value={fmtMXN(totalVipPass)}
+              onClick={montoFilaClicable(totalVipPass) ? () => activarOQuitarFiltroResumen("vipPass") : undefined}
+              active={filtroResumen === "vipPass"}
+            />
           )}
           {totalGiftCard > 0 && (
-            <StatRow label="Gift Card (informativo)" value={fmtMXN(totalGiftCard)} />
+            <StatRow
+              label="Gift Card (informativo)"
+              value={fmtMXN(totalGiftCard)}
+              onClick={montoFilaClicable(totalGiftCard) ? () => activarOQuitarFiltroResumen("giftCard") : undefined}
+              active={filtroResumen === "giftCard"}
+            />
           )}
           {totalOtro > 0 && (
-            <StatRow label="Otros medios / mixto" value={fmtMXN(totalOtro)} />
+            <StatRow
+              label="Otros medios / mixto"
+              value={fmtMXN(totalOtro)}
+              onClick={montoFilaClicable(totalOtro) ? () => activarOQuitarFiltroResumen("otros") : undefined}
+              active={filtroResumen === "otros"}
+            />
           )}
-          <StatRow label="Propinas" value={fmtMXN(totalPropinas)} />
-          <StatRow label="Descuentos" value={fmtMXN(totalDescuentos)} />
+          <StatRow
+            label="Propinas"
+            value={fmtMXN(totalPropinas)}
+            onClick={montoFilaClicable(totalPropinas) ? () => activarOQuitarFiltroResumen("propinas") : undefined}
+            active={filtroResumen === "propinas"}
+          />
+          <StatRow
+            label="Descuentos"
+            value={fmtMXN(totalDescuentos)}
+            onClick={montoFilaClicable(totalDescuentos) ? () => activarOQuitarFiltroResumen("descuentos") : undefined}
+            active={filtroResumen === "descuentos"}
+          />
 
           <Separator className="my-2" />
 
-          <StatRow label="Gastos del día" value={fmtMXN(totalGastos)} />
+          <StatRow
+            label="Gastos del día"
+            value={fmtMXN(totalGastos)}
+            onClick={montoFilaClicable(totalGastos) ? () => setTabPrincipal("gastos") : undefined}
+          />
 
           <Separator className="my-2" />
 
-          <StatRow label="Total Efectivo"      value={fmtMXN(totalEfectivoNeto)} highlight />
-          <StatRow label="Total Tarjeta"      value={fmtMXN(totalTarjeta)} highlight />
-          <StatRow label="Total Transferencia" value={fmtMXN(totalTransf)} highlight />
-          <StatRow label="Total"              value={fmtMXN(totalNeto)} highlight />
+          <StatRow
+            label="Total Efectivo"
+            value={fmtMXN(totalEfectivoNeto)}
+            highlight
+            onClick={montoFilaClicable(totalEfectivoNeto) ? () => activarOQuitarFiltroResumen("totalEfectivo") : undefined}
+            active={filtroResumen === "totalEfectivo"}
+          />
+          <StatRow
+            label="Total Tarjeta"
+            value={fmtMXN(totalTarjeta)}
+            highlight
+            onClick={montoFilaClicable(totalTarjeta) ? () => activarOQuitarFiltroResumen("totalTarjeta") : undefined}
+            active={filtroResumen === "totalTarjeta"}
+          />
+          <StatRow
+            label="Total Transferencia"
+            value={fmtMXN(totalTransf)}
+            highlight
+            onClick={montoFilaClicable(totalTransf) ? () => activarOQuitarFiltroResumen("totalTransferencia") : undefined}
+            active={filtroResumen === "totalTransferencia"}
+          />
+          <StatRow
+            label="Total"
+            value={fmtMXN(totalNeto)}
+            highlight
+            onClick={montoFilaClicable(totalNeto) ? clicTotalResumen : undefined}
+          />
         </div>
 
         {/* Contador de pendientes */}
@@ -1079,7 +1276,7 @@ export default function PagosPage() {
 
       {/* ════════════════════════ ÁREA PRINCIPAL ═══════════════════════════════ */}
       <main className="flex-1 flex flex-col overflow-hidden bg-background">
-        <Tabs defaultValue="pendientes" className="flex flex-col h-full">
+        <Tabs value={tabPrincipal} onValueChange={setTabPrincipal} className="flex flex-col h-full">
           {/* Barra de tabs */}
           <div className="px-4 pt-4 border-b bg-background flex-shrink-0">
             <TabsList className="h-9">
@@ -1330,6 +1527,20 @@ export default function PagosPage() {
                 </SelectContent>
               </Select>
             </div>
+            {filtroResumen && (
+              <div className="mb-3 flex items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-1.5 text-xs">
+                <span>
+                  Filtrando por: {ETIQUETA_FILTRO_RESUMEN[filtroResumen]} · {pagosFiltrados.length} cobros · Suma: {fmtMXN(sumaFiltroResumen)}
+                </span>
+                <button
+                  type="button"
+                  onClick={quitarFiltroResumen}
+                  className="shrink-0 text-muted-foreground hover:text-foreground underline-offset-2 hover:underline"
+                >
+                  Quitar filtro ×
+                </button>
+              </div>
+            )}
             <div className="rounded-lg border overflow-hidden">
               <div className="px-4 py-3 bg-muted/40 border-b flex items-center justify-between">
                 <p className="text-sm font-semibold">Cobros del día</p>
@@ -1340,6 +1551,19 @@ export default function PagosPage() {
                   <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
                 </div>
               ) : pagosFiltrados.length === 0 ? (
+                filtroResumen ? (
+                  <div className="flex flex-col items-center justify-center py-20 text-muted-foreground px-4">
+                    <CreditCard className="h-10 w-10 mb-3 opacity-30" />
+                    <p className="text-sm font-medium text-center">Ningún cobro coincide con este filtro</p>
+                    <button
+                      type="button"
+                      onClick={quitarFiltroResumen}
+                      className="mt-3 text-xs text-foreground underline-offset-2 hover:underline"
+                    >
+                      Quitar filtro ×
+                    </button>
+                  </div>
+                ) : (
                 <div className="flex flex-col items-center justify-center py-20 text-muted-foreground px-4">
                   <CreditCard className="h-10 w-10 mb-3 opacity-30" />
                   <p className="text-sm font-medium text-center">Sin cobros registrados para esta fecha y sucursal</p>
@@ -1349,6 +1573,7 @@ export default function PagosPage() {
                     <strong>Registrar cobros GC faltantes</strong> y luego elige la <strong>fecha de emisión</strong> de la tarjeta en el calendario.
                   </p>
                 </div>
+                )
               ) : (
                 <Table>
                   <TableHeader>
